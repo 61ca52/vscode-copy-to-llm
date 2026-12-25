@@ -320,7 +320,7 @@ export function activate(context: vscode.ExtensionContext) {
       const blocks = editor.selections.map((sel: vscode.Selection) => {
         const text = doc.getText(sel);
         const lines = `${sel.start.line + 1}-${sel.end.line + 1}`;
-        return `${filePath}:${lines}\n\`\`\`${langId}\n${text}\n\`\`\``;
+        return `${filePath}:${lines}\n${fence(text, langId)}`;
       });
 
       const content = blocks.join("\n\n");
@@ -448,7 +448,7 @@ export function activate(context: vscode.ExtensionContext) {
 
       // Combine all diffs
       const combinedDiff = allDiffs.join("\n\n");
-      const content = "```diff\n" + combinedDiff + "\n```";
+      const content = fence(combinedDiff, "diff");
 
       await vscode.env.clipboard.writeText(content);
       if (reasons) {
@@ -559,7 +559,7 @@ async function copySelectedToLLM(uris: vscode.Uri[]) {
     try {
       const fileContent = await fs.promises.readFile(file.fsPath, "utf-8");
       const label = getDisplayPath(file.fsPath);
-      content += `${label}:\n\`\`\`\n${fileContent}\n\`\`\`\n\n`;
+      content += `${label}:\n${fence(fileContent)}\n\n`;
       counts.copied++;
     } catch {
       counts.skipped++;
@@ -589,7 +589,7 @@ async function copyFileToClipboard(filePath: string) {
     return;
   }
   const label = getDisplayPath(filePath);
-  await finishCopy(`${label}:\n\`\`\`\n${fileContent}\n\`\`\``, { copied: 1, skipped: 0 });
+  await finishCopy(`${label}:\n${fence(fileContent)}`, { copied: 1, skipped: 0 });
 }
 
 /**
@@ -733,13 +733,26 @@ async function generateContent(
     try {
       const fileContent = await fs.promises.readFile(file, "utf-8");
       const label = getDisplayPath(file, basePath);
-      content += `${label}:\n\`\`\`\n${fileContent}\n\`\`\`\n\n`;
+      content += `${label}:\n${fence(fileContent)}\n\n`;
       counts.copied++;
     } catch {
       counts.skipped++;
     }
   }
   return content;
+}
+
+/**
+ * Code block with a fence that content cannot close
+ */
+function fence(content: string, info = ""): string {
+  let longest = 0;
+  // Loop: Math.max(...runs) exceeds call stack on large files
+  for (const run of content.matchAll(/`+/g)) {
+    longest = Math.max(longest, run[0].length);
+  }
+  const mark = "`".repeat(Math.max(3, longest + 1));
+  return `${mark}${info}\n${content}${content.endsWith("\n") ? "" : "\n"}${mark}`;
 }
 
 function getDisplayPath(filePath: string, basePathOverride?: string): string {
