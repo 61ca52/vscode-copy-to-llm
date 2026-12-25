@@ -94,6 +94,8 @@ const gitDiffArgs = [
   "--no-color",
   "--no-relative",
   "--submodule=short",
+  // Submodule: only a moved commit, its changes have their own diff
+  "--ignore-submodules=dirty",
   "-M",
   "-U3",
   "--inter-hunk-context=0",
@@ -115,34 +117,85 @@ async function gitDiff(cwd: string, paths: string[]): Promise<string> {
     }
     base = (await gitCommand(["hash-object", "-t", "tree", "/dev/null"], cwd)).trim();
   }
+  const oldPaths = paths.length > 0 ? await getOldPaths(cwd, base) : new Map<string, string>();
+  const groups = paths.map(file => {
+    const oldPath = oldPaths.get(file);
+    // Without old path, Git reports a new file
+    return oldPath === undefined ? [file] : [oldPath, file];
+  });
   let diff = "";
-  // No paths: one call for all changes
-  for (const list of paths.length > 0 ? splitPaths(paths) : [[]]) {
-    // Submodule: only a moved commit, its changes have their own diff
+  for (const list of splitPaths(groups)) {
     // "--" even without paths: folder named "head" makes HEAD ambiguous on Windows
-    diff += await gitCommand([...gitDiffArgs, "--ignore-submodules=dirty", base, "--", ...list], cwd);
+    diff += await gitCommand([...gitDiffArgs, base, "--", ...list], cwd);
   }
   return diff;
 }
 
 /**
- * Split paths into lists that fit on a command line.
+ * Old path of each file renamed since base, by new path
+ */
+async function getOldPaths(cwd: string, base: string): Promise<Map<string, string>> {
+  const oldPaths = new Map<string, string>();
+  const fields = (await gitCommand([...gitDiffArgs, "--name-status", "-z", base, "--"], cwd)).split("\0");
+  // <status> <path>, renamed: R<similarity> <old path> <new path>
+  for (let i = 0; i < fields.length; i += 2) {
+    if (fields[i].startsWith("R")) {
+      oldPaths.set(fields[i + 2], fields[i + 1]);
+      i++;
+    }
+  }
+  return oldPaths;
+}
+
+/**
+ * Untracked files as new files. With an error, the diff is incomplete.
+ */
+async function gitDiffUntracked(cwd: string, paths: string[]): Promise<{ diff: string; error?: Error }> {
+  let error: Error | undefined;
+  // Locked file, link to folder: keep other files
+  const run = (args: string[]) => gitCommand(args, cwd).catch((err: Error) => {
+    error ??= err;
+    return "";
+  });
+
+  let names = "";
+  for (const list of splitPaths(paths.map(file => [file]))) {
+    names += await run(["ls-files", "--others", "--exclude-standard", "-z", "--", ...list]);
+  }
+  // "/" at end: other repository inside this one
+  const files = names.split("\0").filter(name => name && !name.endsWith("/"));
+
+  let diff = "";
+  const batchSize = 8;
+  for (let i = 0; i < files.length; i += batchSize) {
+    const diffs = await Promise.all(files.slice(i, i + batchSize).map(file =>
+      // "-": stdin, Git waits forever
+      run([...gitDiffArgs, "--no-index", "--", "/dev/null", file === "-" ? "./-" : file])
+    ));
+    diff += diffs.join("");
+  }
+  return { diff, error };
+}
+
+/**
+ * Split groups of paths into lists that fit on a command line. A group stays in one list.
+ * Without groups, there is one empty list: one call for all files.
  * Windows allows 32,767 characters, including the program and its options.
  */
-function splitPaths(paths: string[]): string[][] {
+function splitPaths(groups: string[][]): string[][] {
   const lists: string[][] = [];
   let free = 0;
-  for (const file of paths) {
+  for (const group of groups) {
     // Quotes and space around each path
-    const length = file.length + 3;
+    const length = group.join('" "').length + 3;
     if (length > free) {
       lists.push([]);
       free = 30000;
     }
-    lists[lists.length - 1].push(file);
+    lists[lists.length - 1].push(...group);
     free -= length;
   }
-  return lists;
+  return lists.length > 0 ? lists : [[]];
 }
 
 interface Repo {
@@ -358,7 +411,12 @@ export function activate(context: vscode.ExtensionContext) {
 
       for (const [root, { submodule, paths }] of repos) {
         try {
-          const diff = await gitDiff(root, [...paths]);
+          const tracked = await gitDiff(root, [...paths]);
+          const { diff: untracked, error } = await gitDiffUntracked(root, [...paths]);
+          if (error) {
+            addError(root, error);
+          }
+          const diff = tracked + untracked;
           if (!diff.trim()) {
             continue;
           }
