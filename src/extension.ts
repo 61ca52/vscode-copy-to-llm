@@ -61,19 +61,42 @@ async function gitFromPath(): Promise<string | undefined> {
 }
 
 /**
- * Safely execute a git command with proper argument handling (no shell injection)
+ * Safely execute a git command with proper argument handling (no shell injection).
+ * A failure throws an error with the folder and the reason.
  */
 async function gitCommand(args: string[], cwd: string): Promise<string> {
   try {
-    const { stdout } = await execFileAsync(await findGit(), args, { cwd });
+    const { stdout } = await execFileAsync(await findGit(), args, { cwd, maxBuffer: Infinity });
     return stdout;
   } catch (err: any) {
-    // If git command fails, return empty string (e.g., no diff)
-    if (err.stdout !== undefined) {
+    // diff --no-index: 1 with output = differences found
+    if (err.code === 1 && err.stdout && args.includes("--no-index")) {
       return err.stdout;
     }
+    // Skip warnings: Git prints "LF will be replaced by CRLF" before the error
+    const lines: string[] = (err.stderr || err.message).trim().split("\n");
+    const reason = lines.find(line => !line.startsWith("warning:")) ?? lines[0];
+    err.message = `${cwd}: ${reason}`;
     throw err;
   }
+}
+
+/**
+ * Staged and unstaged changes against HEAD, before the first commit against the empty tree
+ */
+async function gitDiff(cwd: string, paths: string[]): Promise<string> {
+  let base = "HEAD";
+  try {
+    await gitCommand(["rev-parse", "--verify", "--quiet", "HEAD"], cwd);
+  } catch (err: any) {
+    // 1: no commit yet
+    if (err.code !== 1) {
+      throw err;
+    }
+    base = (await gitCommand(["hash-object", "-t", "tree", "/dev/null"], cwd)).trim();
+  }
+  // "--" even without paths: folder named "head" makes HEAD ambiguous on Windows
+  return gitCommand(["diff", base, "--", ...paths], cwd);
 }
 
 /**
@@ -189,120 +212,64 @@ export function activate(context: vscode.ExtensionContext) {
         .filter(Boolean);
 
       let allDiffs: string[] = [];
+      // Repository folder -> first error message
+      const errors = new Map<string, string>();
+      const addError = (repo: string, err: Error) => {
+        if (!errors.has(repo)) {
+          errors.set(repo, err.message);
+        }
+      };
 
-      try {
-        if (picked.length > 0) {
-          // Handle specific files/paths, including submodules
-          for (const filePath of picked) {
-            const relativePath = path.relative(wsFolder, filePath);
-
-            // Check if this file is in a submodule
-            const submoduleInfo = await getSubmoduleInfo(wsFolder, filePath);
-
-            if (submoduleInfo) {
-              // Handle submodule file
-              const submoduleRelativePath = path.relative(submoduleInfo.path, filePath);
-
-              try {
-                const stdout = await gitCommand(
-                  ["diff", "HEAD", "--", submoduleRelativePath],
-                  submoduleInfo.path
-                );
-
-                if (stdout.trim()) {
-                  allDiffs.push(`# Submodule: ${submoduleInfo.name}\n${stdout}`);
-                }
-              } catch {
-                // Try unstaged changes in submodule
-                try {
-                  const unstagedDiff = await gitCommand(
-                    ["diff", "--", submoduleRelativePath],
-                    submoduleInfo.path
-                  );
-
-                  if (unstagedDiff.trim()) {
-                    allDiffs.push(`# Submodule: ${submoduleInfo.name} (unstaged)\n${unstagedDiff}`);
-                  }
-                } catch {
-                  // Silently ignore - file may not have changes
-                }
-              }
-            } else {
-              // Handle regular file
-              try {
-                const stdout = await gitCommand(
-                  ["diff", "HEAD", "--", relativePath],
-                  wsFolder
-                );
-
-                if (stdout.trim()) {
-                  allDiffs.push(stdout);
-                } else {
-                  // Try unstaged changes
-                  const unstagedDiff = await gitCommand(
-                    ["diff", "--", relativePath],
-                    wsFolder
-                  );
-
-                  if (unstagedDiff.trim()) {
-                    allDiffs.push(unstagedDiff);
-                  }
-                }
-              } catch {
-                // Silently ignore - file may not have changes
-              }
-            }
+      // Submodule or workspace folder, all changes or one file; false: no diff
+      const addDiff = async (submodule?: { name: string; path: string }, filePath?: string): Promise<boolean> => {
+        const repo = submodule?.path ?? wsFolder;
+        try {
+          const stdout = await gitDiff(repo, filePath ? [path.relative(repo, filePath)] : []);
+          if (stdout.trim()) {
+            allDiffs.push(submodule ? `# Submodule: ${submodule.name}\n${stdout}` : stdout);
+            return true;
           }
-        } else {
-          // No specific files selected, get all changes including submodules
-          // Get main repository changes
-          try {
-            const mainDiff = await gitCommand(["diff", "HEAD"], wsFolder);
+        } catch (err: any) {
+          addError(repo, err);
+        }
+        return false;
+      };
 
-            if (mainDiff.trim()) {
-              allDiffs.push(mainDiff);
-            } else {
-              // Try unstaged changes
-              const unstagedDiff = await gitCommand(["diff"], wsFolder);
+      if (picked.length > 0) {
+        // Handle specific files/paths, including submodules
+        for (const filePath of picked) {
+          // Check if this file is in a submodule
+          const { submodule, error } = await getSubmoduleInfo(wsFolder, filePath);
+          const found = await addDiff(submodule, filePath);
 
-              if (unstagedDiff.trim()) {
-                allDiffs.push(unstagedDiff);
-              }
-            }
-          } catch {
-            // Silently ignore - repo may not have changes
-          }
-
-          // Get submodule changes
-          const submodules = await getSubmodules(wsFolder);
-          for (const submodule of submodules) {
-            try {
-              const subDiff = await gitCommand(["diff", "HEAD"], submodule.path);
-
-              if (subDiff.trim()) {
-                allDiffs.push(`# Submodule: ${submodule.name}\n${subDiff}`);
-              } else {
-                // Try unstaged changes in submodule
-                const unstagedSubDiff = await gitCommand(["diff"], submodule.path);
-
-                if (unstagedSubDiff.trim()) {
-                  allDiffs.push(`# Submodule: ${submodule.name} (unstaged)\n${unstagedSubDiff}`);
-                }
-              }
-            } catch {
-              // Silently ignore - submodule may not have changes
-            }
+          // Possible reason for no diff: file in a submodule Git did not list
+          if (!found && error) {
+            addError(wsFolder, error);
           }
         }
-      } catch (err: any) {
-        vscode.window.showErrorMessage(
-          `Git diff failed: ${err.message ?? err}`
-        );
-        return;
+      } else {
+        // No specific files selected, get all changes including submodules
+        // Get main repository changes
+        await addDiff();
+
+        // Get submodule changes
+        const { submodules, error } = await getSubmodules(wsFolder);
+        if (error) {
+          addError(wsFolder, error);
+        }
+        for (const submodule of submodules) {
+          await addDiff(submodule);
+        }
       }
 
+      const reasons = [...errors.values()].join("; ");
+
       if (allDiffs.length === 0) {
-        vscode.window.showInformationMessage("No changes to diff.");
+        if (reasons) {
+          vscode.window.showErrorMessage(`Git diff failed: ${reasons}`);
+        } else {
+          vscode.window.showInformationMessage("No changes to diff.");
+        }
         return;
       }
 
@@ -311,7 +278,11 @@ export function activate(context: vscode.ExtensionContext) {
       const content = "```diff\n" + combinedDiff + "\n```";
 
       await vscode.env.clipboard.writeText(content);
-      vscode.window.showInformationMessage("Git diff copied to clipboard.");
+      if (reasons) {
+        vscode.window.showWarningMessage(`Git diff copied to clipboard, but Git failed in ${reasons}`);
+      } else {
+        vscode.window.showInformationMessage("Git diff copied to clipboard.");
+      }
       await showPreview(content);
     }
   );
@@ -319,32 +290,36 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 // Helper function to get submodule information for a given file path
-async function getSubmoduleInfo(workspaceRoot: string, filePath: string): Promise<{ name: string; path: string } | null> {
-  try {
-    const stdout = await gitCommand(["submodule", "status", "--recursive"], workspaceRoot);
-    const submodules = parseSubmoduleStatus(stdout, workspaceRoot);
+// error: file in no listed submodule, list incomplete
+async function getSubmoduleInfo(workspaceRoot: string, filePath: string): Promise<{ submodule?: { name: string; path: string }; error?: Error }> {
+  const { submodules, error } = await getSubmodules(workspaceRoot);
 
-    // Check if the file path is within any submodule
-    for (const submodule of submodules) {
-      if (filePath.startsWith(submodule.path + path.sep) || filePath === submodule.path) {
-        return submodule;
-      }
+  // Check if the file path is within any submodule
+  for (const submodule of submodules) {
+    if (filePath.startsWith(submodule.path + path.sep) || filePath === submodule.path) {
+      return { submodule };
     }
-
-    return null;
-  } catch {
-    return null;
   }
+
+  return { error };
 }
 
 // Helper function to get all submodules
-async function getSubmodules(workspaceRoot: string): Promise<{ name: string; path: string }[]> {
+async function getSubmodules(workspaceRoot: string): Promise<{ submodules: { name: string; path: string }[]; error?: Error }> {
+  let stdout: string;
+  let error: Error | undefined;
   try {
-    const stdout = await gitCommand(["submodule", "status", "--recursive"], workspaceRoot);
-    return parseSubmoduleStatus(stdout, workspaceRoot);
-  } catch {
-    return [];
+    stdout = await gitCommand(["submodule", "status", "--recursive"], workspaceRoot);
+  } catch (err: any) {
+    // Git stops at a broken submodule: keep those listed before
+    stdout = err.stdout ?? "";
+    error = err;
   }
+
+  // Folder missing (deleted, sparse checkout): nothing to diff, Git cannot start there
+  const submodules = parseSubmoduleStatus(stdout, workspaceRoot)
+    .filter(submodule => fs.existsSync(submodule.path));
+  return { submodules, error };
 }
 
 async function getExplorerSelection(): Promise<vscode.Uri[] | undefined> {
