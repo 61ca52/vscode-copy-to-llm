@@ -8,12 +8,64 @@ import { promisify } from "util";
 
 const execFileAsync = promisify(execFile);
 
+let gitPath: string | undefined;
+
+/**
+ * Find the Git binary once and return its absolute path.
+ * With a bare name, Node on Windows prefers a git.exe in the workspace.
+ */
+async function findGit(): Promise<string> {
+  gitPath ??= await gitFromExtension() ?? await gitFromPath();
+  if (!gitPath) {
+    throw new Error('Git not found. Install Git or set "git.path".');
+  }
+  return gitPath;
+}
+
+/**
+ * Git path of the built-in Git extension, includes the "git.path" setting
+ */
+async function gitFromExtension(): Promise<string | undefined> {
+  try {
+    const git = await vscode.extensions.getExtension("vscode.git")?.activate();
+    const file = git?.getAPI(1).git.path;
+    return file && path.isAbsolute(file) ? file : undefined;
+  } catch {
+    // Git support disabled: getAPI throws
+    return undefined;
+  }
+}
+
+/**
+ * First Git binary in an absolute PATH folder outside the workspace
+ */
+async function gitFromPath(): Promise<string | undefined> {
+  const name = process.platform === "win32" ? "git.exe" : "git";
+  for (const entry of (process.env.PATH ?? "").split(path.delimiter)) {
+    // Quotes: allowed in Windows PATH
+    const folder = entry.replace(/^"(.*)"$/, "$1");
+    const file = path.resolve(folder, name);
+    if (!path.isAbsolute(folder) || vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file))) {
+      continue;
+    }
+    try {
+      await fs.promises.access(file, fs.constants.X_OK);
+      if ((await fs.promises.stat(file)).isFile()) {
+        return file;
+      }
+    } catch {
+      // Missing or not executable
+    }
+  }
+  return undefined;
+}
+
 /**
  * Safely execute a git command with proper argument handling (no shell injection)
  */
 async function gitCommand(args: string[], cwd: string): Promise<string> {
   try {
-    const { stdout } = await execFileAsync("git", args, { cwd });
+    const { stdout } = await execFileAsync(await findGit(), args, { cwd });
     return stdout;
   } catch (err: any) {
     // If git command fails, return empty string (e.g., no diff)
@@ -118,6 +170,13 @@ export function activate(context: vscode.ExtensionContext) {
       const wsFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
       if (!wsFolder) {
         vscode.window.showWarningMessage("No open workspace - nothing to diff.");
+        return;
+      }
+
+      try {
+        await findGit();
+      } catch (err: any) {
+        vscode.window.showErrorMessage(err.message);
         return;
       }
 
