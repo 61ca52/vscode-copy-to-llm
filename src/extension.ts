@@ -83,6 +83,25 @@ async function gitCommand(args: string[], cwd: string): Promise<string> {
 }
 
 /**
+ * Start of every git diff call, overrides user settings such as color.ui and diff.noprefix
+ */
+const gitDiffArgs = [
+  "-c", "core.quotepath=false",
+  "-c", "diff.suppressBlankEmpty=false",
+  "diff",
+  "--no-ext-diff",
+  "--no-textconv",
+  "--no-color",
+  "--no-relative",
+  "--submodule=short",
+  "-M",
+  "-U3",
+  "--inter-hunk-context=0",
+  "--src-prefix=a/",
+  "--dst-prefix=b/",
+];
+
+/**
  * Staged and unstaged changes against HEAD, before the first commit against the empty tree
  */
 async function gitDiff(cwd: string, paths: string[]): Promise<string> {
@@ -101,7 +120,7 @@ async function gitDiff(cwd: string, paths: string[]): Promise<string> {
   for (const list of paths.length > 0 ? splitPaths(paths) : [[]]) {
     // Submodule: only a moved commit, its changes have their own diff
     // "--" even without paths: folder named "head" makes HEAD ambiguous on Windows
-    diff += await gitCommand(["diff", "--ignore-submodules=dirty", base, "--", ...list], cwd);
+    diff += await gitCommand([...gitDiffArgs, "--ignore-submodules=dirty", base, "--", ...list], cwd);
   }
   return diff;
 }
