@@ -66,7 +66,8 @@ async function gitFromPath(): Promise<string | undefined> {
  */
 async function gitCommand(args: string[], cwd: string): Promise<string> {
   try {
-    const { stdout } = await execFileAsync(await findGit(), args, { cwd, maxBuffer: Infinity });
+    // -C instead of cwd: VS Code blocks UNC folders in cwd, Git returns them for network drives
+    const { stdout } = await execFileAsync(await findGit(), ["-C", cwd, ...args], { maxBuffer: Infinity });
     return stdout;
   } catch (err: any) {
     // diff --no-index: 1 with output = differences found
@@ -95,27 +96,95 @@ async function gitDiff(cwd: string, paths: string[]): Promise<string> {
     }
     base = (await gitCommand(["hash-object", "-t", "tree", "/dev/null"], cwd)).trim();
   }
-  // "--" even without paths: folder named "head" makes HEAD ambiguous on Windows
-  return gitCommand(["diff", base, "--", ...paths], cwd);
+  let diff = "";
+  // No paths: one call for all changes
+  for (const list of paths.length > 0 ? splitPaths(paths) : [[]]) {
+    // Submodule: only a moved commit, its changes have their own diff
+    // "--" even without paths: folder named "head" makes HEAD ambiguous on Windows
+    diff += await gitCommand(["diff", "--ignore-submodules=dirty", base, "--", ...list], cwd);
+  }
+  return diff;
 }
 
 /**
- * Parse git submodule status output into structured data
+ * Split paths into lists that fit on a command line.
+ * Windows allows 32,767 characters, including the program and its options.
  */
-function parseSubmoduleStatus(stdout: string, workspaceRoot: string): { name: string; path: string }[] {
-  return stdout.split('\n')
-    .filter(line => line.trim())
-    .map(line => {
-      // Match git submodule status line: [+-]<sha> <path> (<branch>)
-      const match = line.match(/^\s*[+-]?([a-f0-9]+)\s+(.+?)(?:\s+\(.+\))?$/);
-      if (match) {
-        const submodulePath = path.resolve(workspaceRoot, match[2]);
-        const submoduleName = path.basename(match[2]);
-        return { name: submoduleName, path: submodulePath };
-      }
-      return null;
-    })
-    .filter((item): item is { name: string; path: string } => item !== null);
+function splitPaths(paths: string[]): string[][] {
+  const lists: string[][] = [];
+  let free = 0;
+  for (const file of paths) {
+    // Quotes and space around each path
+    const length = file.length + 3;
+    if (length > free) {
+      lists.push([]);
+      free = 30000;
+    }
+    lists[lists.length - 1].push(file);
+    free -= length;
+  }
+  return lists;
+}
+
+interface Repo {
+  root: string;
+  // File inside repository, with slashes
+  path: string;
+  submodule: boolean;
+}
+
+/**
+ * Find the repository of a file. Git runs in folder, by default the nearest existing folder above the file.
+ * Pass a workspace folder or repository root as folder too: its parent belongs to another repository or to none.
+ * The cache holds the output per folder, for one command.
+ */
+async function findRepo(file: string, folder?: string, cache = new Map<string, Promise<string>>()): Promise<Repo> {
+  const cwd = folder ?? await nearestFolder(path.dirname(file));
+  let lookup = cache.get(cwd);
+  if (!lookup) {
+    lookup = gitCommand(["rev-parse", "--show-toplevel", "--show-prefix", "--show-superproject-working-tree"], cwd);
+    cache.set(cwd, lookup);
+  }
+  const [root, prefix, superproject] = (await lookup).split("\n");
+
+  // Case as in file: Git prints case on disk, index can differ
+  const end = toSlashes(`${cwd}/`).slice(-prefix.length);
+  const inside = end.toLowerCase() === prefix.toLowerCase() ? end : prefix;
+  return {
+    root: path.resolve(root),
+    // Not relative to root: Git resolves symlinks and subst drives there
+    path: inside + toSlashes(path.relative(cwd, file)),
+    submodule: Boolean(superproject),
+  };
+}
+
+/**
+ * The folder itself or the nearest existing one above it
+ */
+async function nearestFolder(folder: string): Promise<string> {
+  const isFolder = await fs.promises.stat(folder).then(stats => stats.isDirectory(), () => false);
+  const parent = path.dirname(folder);
+  return isFolder || parent === folder ? folder : nearestFolder(parent);
+}
+
+function toSlashes(file: string): string {
+  return file.split(path.sep).join("/");
+}
+
+/**
+ * Path of a repository for its header, mainRoot is the repository of the first workspace folder
+ */
+function getRepoLabel(root: string, mainRoot?: string): string {
+  const folder = vscode.workspace.workspaceFolders?.find(({ uri }) => !path.relative(uri.fsPath, root));
+  if (folder) {
+    return folder.name;
+  }
+  let label = vscode.workspace.asRelativePath(root);
+  // Absolute: outside every workspace folder
+  if (path.isAbsolute(label) && mainRoot) {
+    label = toSlashes(path.relative(mainRoot, root));
+  }
+  return path.isAbsolute(label) || label.startsWith("..") ? path.basename(root) : label;
 }
 
 export function activate(context: vscode.ExtensionContext) {
@@ -190,8 +259,19 @@ export function activate(context: vscode.ExtensionContext) {
   const copyDiff = vscode.commands.registerCommand(
     "extension.copyDiffToLLM",
     async (...args: any[]) => {
-      const wsFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-      if (!wsFolder) {
+      // Collect paths from SCM list to resource/resourceUri
+      const flattened = args.length === 1 && Array.isArray(args[0])
+        ? args[0]
+        : args;
+      const picked: string[] = flattened
+        .map((r: any) => (r?.resourceUri ?? r)?.fsPath)
+        .filter(Boolean);
+
+      // Nothing selected: repository of "..." menu, otherwise all workspace folders
+      const wsFolders = (vscode.workspace.workspaceFolders ?? []).map(({ uri }) => uri.fsPath);
+      const scmRoot: string | undefined = args[0]?.rootUri?.fsPath;
+      const folders = scmRoot ? [scmRoot] : wsFolders;
+      if (picked.length === 0 && folders.length === 0) {
         vscode.window.showWarningMessage("No open workspace - nothing to diff.");
         return;
       }
@@ -203,14 +283,6 @@ export function activate(context: vscode.ExtensionContext) {
         return;
       }
 
-      // Collect paths from SCM list to resource/resourceUri
-      const flattened = args.length === 1 && Array.isArray(args[0])
-        ? args[0]
-        : args;
-      const picked = flattened
-        .map((r: any) => (r?.resourceUri ?? r)?.fsPath)
-        .filter(Boolean);
-
       let allDiffs: string[] = [];
       // Repository folder -> first error message
       const errors = new Map<string, string>();
@@ -220,45 +292,66 @@ export function activate(context: vscode.ExtensionContext) {
         }
       };
 
-      // Submodule or workspace folder, all changes or one file; false: no diff
-      const addDiff = async (submodule?: { name: string; path: string }, filePath?: string): Promise<boolean> => {
-        const repo = submodule?.path ?? wsFolder;
-        try {
-          const stdout = await gitDiff(repo, filePath ? [path.relative(repo, filePath)] : []);
-          if (stdout.trim()) {
-            allDiffs.push(submodule ? `# Submodule: ${submodule.name}\n${stdout}` : stdout);
-            return true;
-          }
-        } catch (err: any) {
-          addError(repo, err);
+      // Repository root -> selected paths, none: all changes
+      const repos = new Map<string, { submodule: boolean; paths: Set<string> }>();
+      const addRepo = (root: string, submodule: boolean, filePath?: string) => {
+        const repo = repos.get(root) ?? { submodule, paths: new Set<string>() };
+        if (filePath !== undefined) {
+          repo.paths.add(filePath);
         }
-        return false;
+        repos.set(root, repo);
       };
+      const cache = new Map<string, Promise<string>>();
 
       if (picked.length > 0) {
-        // Handle specific files/paths, including submodules
-        for (const filePath of picked) {
-          // Check if this file is in a submodule
-          const { submodule, error } = await getSubmoduleInfo(wsFolder, filePath);
-          const found = await addDiff(submodule, filePath);
-
-          // Possible reason for no diff: file in a submodule Git did not list
-          if (!found && error) {
-            addError(wsFolder, error);
+        for (const file of picked) {
+          try {
+            const repo = await findRepo(file, undefined, cache);
+            addRepo(repo.root, repo.submodule, repo.path);
+          } catch (err: any) {
+            addError(path.dirname(file), err);
           }
         }
       } else {
-        // No specific files selected, get all changes including submodules
-        // Get main repository changes
-        await addDiff();
-
-        // Get submodule changes
-        const { submodules, error } = await getSubmodules(wsFolder);
-        if (error) {
-          addError(wsFolder, error);
+        for (const folder of folders) {
+          try {
+            const { root, submodule } = await findRepo(folder, folder, cache);
+            // Two workspace folders in one repository
+            if (repos.has(root)) {
+              continue;
+            }
+            addRepo(root, submodule);
+            const { submodules, error } = await getSubmodules(root);
+            submodules.forEach(submoduleRoot => addRepo(submoduleRoot, true));
+            if (error) {
+              addError(root, error);
+            }
+          } catch (err: any) {
+            addError(folder, err);
+          }
         }
-        for (const submodule of submodules) {
-          await addDiff(submodule);
+      }
+
+      // No repository: header for every diff
+      const mainRoot = wsFolders.length > 0
+        ? await findRepo(wsFolders[0], wsFolders[0], cache).then(repo => repo.root, () => undefined)
+        : undefined;
+
+      for (const [root, { submodule, paths }] of repos) {
+        try {
+          const diff = await gitDiff(root, [...paths]);
+          if (!diff.trim()) {
+            continue;
+          }
+          if (root === mainRoot) {
+            // First, no header: diff below a header belongs to that repository
+            allDiffs.unshift(diff);
+          } else {
+            const kind = submodule ? "Submodule" : "Repository";
+            allDiffs.push(`# ${kind}: ${getRepoLabel(root, mainRoot)}\n${diff}`);
+          }
+        } catch (err: any) {
+          addError(root, err);
         }
       }
 
@@ -289,36 +382,29 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(copyDiff);
 }
 
-// Helper function to get submodule information for a given file path
-// error: file in no listed submodule, list incomplete
-async function getSubmoduleInfo(workspaceRoot: string, filePath: string): Promise<{ submodule?: { name: string; path: string }; error?: Error }> {
-  const { submodules, error } = await getSubmodules(workspaceRoot);
-
-  // Check if the file path is within any submodule
-  for (const submodule of submodules) {
-    if (filePath.startsWith(submodule.path + path.sep) || filePath === submodule.path) {
-      return { submodule };
-    }
-  }
-
-  return { error };
-}
-
-// Helper function to get all submodules
-async function getSubmodules(workspaceRoot: string): Promise<{ submodules: { name: string; path: string }[]; error?: Error }> {
+/**
+ * Roots of all initialized submodules, including nested ones. With an error, the list is incomplete.
+ */
+async function getSubmodules(root: string): Promise<{ submodules: string[]; error?: Error }> {
   let stdout: string;
   let error: Error | undefined;
   try {
-    stdout = await gitCommand(["submodule", "status", "--recursive"], workspaceRoot);
+    stdout = await gitCommand(["submodule", "status", "--recursive"], root);
   } catch (err: any) {
     // Git stops at a broken submodule: keep those listed before
     stdout = err.stdout ?? "";
     error = err;
   }
 
-  // Folder missing (deleted, sparse checkout): nothing to diff, Git cannot start there
-  const submodules = parseSubmoduleStatus(stdout, workspaceRoot)
-    .filter(submodule => fs.existsSync(submodule.path));
+  const submodules: string[] = [];
+  // <state><sha> <path> (<ref>), state "-": not initialized
+  for (const [, state, name] of stdout.matchAll(/^([ +U])[0-9a-f]+ (.+?)(?: \([^ ]+\))?$/gm)) {
+    const submodule = path.resolve(root, name);
+    // "U" (conflict): maybe not initialized, without .git Git finds parent repository
+    if (state !== "U" || fs.existsSync(path.join(submodule, ".git"))) {
+      submodules.push(submodule);
+    }
+  }
   return { submodules, error };
 }
 
