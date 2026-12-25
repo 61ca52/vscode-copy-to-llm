@@ -281,13 +281,16 @@ export function activate(context: vscode.ExtensionContext) {
 
       if (selectedUris && selectedUris.length > 0) {
         await copySelectedToLLM(selectedUris);
-      } else if (uri && uri.scheme === "file") {
+      } else if (uri) {
         try {
-          const stats = fs.statSync(uri.fsPath);
-          if (stats.isDirectory()) {
+          const stats = uri.scheme === "file" ? fs.statSync(uri.fsPath) : undefined;
+          if (stats?.isDirectory()) {
             await copyFolderToLLM([uri]);
-          } else if (stats.isFile()) {
+          } else if (stats?.isFile()) {
             await copyFileToClipboard(uri.fsPath);
+          } else {
+            // Not on disk or not a regular file
+            await finishCopy("", { copied: 0, skipped: 1 });
           }
         } catch (err: any) {
           vscode.window.showErrorMessage(`Cannot access path: ${err.message}`);
@@ -516,9 +519,18 @@ async function getExplorerSelection(): Promise<vscode.Uri[] | undefined> {
   }
 }
 
+/**
+ * Number of files in one "Copy to LLM" run, without ignored files
+ */
+interface CopyCounts {
+  copied: number;
+  skipped: number;
+}
+
 async function copySelectedToLLM(uris: vscode.Uri[]) {
   const directories: vscode.Uri[] = [];
   const files: vscode.Uri[] = [];
+  const counts: CopyCounts = { copied: 0, skipped: 0 };
 
   for (const uri of uris) {
     try {
@@ -529,7 +541,8 @@ async function copySelectedToLLM(uris: vscode.Uri[]) {
         files.push(uri);
       }
     } catch {
-      // Skip inaccessible paths
+      // Deleted, inaccessible or not on disk
+      counts.skipped++;
     }
   }
 
@@ -537,8 +550,8 @@ async function copySelectedToLLM(uris: vscode.Uri[]) {
 
   // Process directories
   for (const dir of directories) {
-    const dirFiles = await getFilesByExtensions(dir.fsPath);
-    content += await generateContent(dir.fsPath, dirFiles);
+    const dirFiles = await getFilesByExtensions(dir.fsPath, counts);
+    content += await generateContent(dir.fsPath, dirFiles, counts);
   }
 
   // Process individual files
@@ -547,43 +560,57 @@ async function copySelectedToLLM(uris: vscode.Uri[]) {
       const fileContent = await fs.promises.readFile(file.fsPath, "utf-8");
       const label = getDisplayPath(file.fsPath);
       content += `${label}:\n\`\`\`\n${fileContent}\n\`\`\`\n\n`;
+      counts.copied++;
     } catch {
-      // Skip unreadable files
+      counts.skipped++;
     }
   }
 
-  await vscode.env.clipboard.writeText(content);
-  vscode.window.showInformationMessage("Content copied to clipboard");
-
-  await showPreview(content);
+  await finishCopy(content, counts);
 }
 
 async function copyFolderToLLM(uris: vscode.Uri[]) {
+  const counts: CopyCounts = { copied: 0, skipped: 0 };
   let content = "";
   for (const uri of uris) {
-    const files = await getFilesByExtensions(uri.fsPath);
-    content += await generateContent(uri.fsPath, files);
+    const files = await getFilesByExtensions(uri.fsPath, counts);
+    content += await generateContent(uri.fsPath, files, counts);
+  }
+
+  await finishCopy(content, counts);
+}
+
+async function copyFileToClipboard(filePath: string) {
+  let fileContent: string;
+  try {
+    fileContent = await fs.promises.readFile(filePath, "utf-8");
+  } catch (err: any) {
+    vscode.window.showErrorMessage(`Cannot read file: ${err.message}`);
+    return;
+  }
+  const label = getDisplayPath(filePath);
+  await finishCopy(`${label}:\n\`\`\`\n${fileContent}\n\`\`\``, { copied: 1, skipped: 0 });
+}
+
+/**
+ * End of a "Copy to LLM" run: write the clipboard, show the numbers, open the preview.
+ * Without content, it only shows a warning.
+ */
+async function finishCopy(content: string, { copied, skipped }: CopyCounts) {
+  if (!content) {
+    vscode.window.showWarningMessage('Nothing to copy. Check "copyToLLM.extensions" and "copyToLLM.ignore".');
+    return;
   }
 
   await vscode.env.clipboard.writeText(content);
-  vscode.window.showInformationMessage("Content copied to clipboard");
+  const files = copied === 1 ? "file" : "files";
+  const note = skipped > 0 ? ` ${skipped} skipped: extension not configured or not readable.` : "";
+  vscode.window.showInformationMessage(`Copied ${copied} ${files} to the clipboard.${note}`);
 
   await showPreview(content);
 }
 
-async function copyFileToClipboard(filePath: string) {
-  try {
-    const fileContent = await fs.promises.readFile(filePath, "utf-8");
-    const label = getDisplayPath(filePath);
-    const content = `${label}:\n\`\`\`\n${fileContent}\n\`\`\``;
-    await vscode.env.clipboard.writeText(content);
-    vscode.window.showInformationMessage("Content copied to clipboard");
-  } catch (err: any) {
-    vscode.window.showErrorMessage(`Cannot read file: ${err.message}`);
-  }
-}
-
-async function getFilesByExtensions(dirPath: string): Promise<string[]> {
+async function getFilesByExtensions(dirPath: string, counts: CopyCounts): Promise<string[]> {
   const files: string[] = [];
 
   const config = vscode.workspace.getConfiguration("copyToLLM");
@@ -682,11 +709,14 @@ async function getFilesByExtensions(dirPath: string): Promise<string[]> {
           const fileExtension = path.extname(entry.name);
           if (extensions.includes(fileExtension)) {
             files.push(fullPath);
+          } else {
+            counts.skipped++;
           }
         }
       }
     } catch {
-      // Skip inaccessible directories
+      // Unreadable folder: counts once, its files unknown
+      counts.skipped++;
     }
   }
   await traverse(dirPath);
@@ -695,7 +725,8 @@ async function getFilesByExtensions(dirPath: string): Promise<string[]> {
 
 async function generateContent(
   basePath: string,
-  files: string[]
+  files: string[],
+  counts: CopyCounts
 ): Promise<string> {
   let content = "";
   for (const file of files) {
@@ -703,8 +734,9 @@ async function generateContent(
       const fileContent = await fs.promises.readFile(file, "utf-8");
       const label = getDisplayPath(file, basePath);
       content += `${label}:\n\`\`\`\n${fileContent}\n\`\`\`\n\n`;
+      counts.copied++;
     } catch {
-      // Skip unreadable files
+      counts.skipped++;
     }
   }
   return content;
