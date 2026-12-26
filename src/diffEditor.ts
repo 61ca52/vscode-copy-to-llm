@@ -187,9 +187,9 @@ function parseQuery(uri: vscode.Uri): Record<string, string | undefined> {
 }
 
 /**
- * Path of the file that one side shows
+ * Path of the file that a URI stands for, such as one side of a pair
  */
-function getFile(uri: vscode.Uri): string {
+export function getFile(uri: vscode.Uri): string {
   if (uri.scheme === "git") {
     return parseQuery(uri).path ?? uri.fsPath;
   }

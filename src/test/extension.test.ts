@@ -12,6 +12,7 @@ import type * as vscode from "vscode";
 // Before extension: replaces its "vscode" module
 import * as mock from "./mock";
 import { activate } from "../extension";
+import type { TimelineItem } from "../timeline";
 
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "copy-to-llm-"));
 after(() => fs.rmSync(temp, { recursive: true }));
@@ -127,13 +128,30 @@ async function copy(command: string, args: unknown[], message: string): Promise<
 
 /**
  * Copy the diff of the given items or, without items, of the whole workspace. The status in Git must stay the same.
- * The "index" line is left out: its hashes depend on the Git version.
  */
 async function copyDiff(...items: unknown[]): Promise<string[]> {
   const getStatus = () => mock.workspace.workspaceFolders.map(({ uri }) => git(uri.fsPath, "status", "--short"));
   const status = getStatus();
-  const lines = await copy("extension.copyDiffToLLM", items, "Git diff copied to clipboard.");
+  const lines = await copyLines("extension.copyDiffToLLM", items);
   assert.deepEqual(getStatus(), status);
+  return lines;
+}
+
+/**
+ * Copy entries of the Timeline view, the first one is clicked. The file or folder that the view shows is given relative
+ * to the temporary folder, undefined for the whole workspace.
+ */
+async function copyTimeline(shown: string | undefined, ...items: TimelineItem[]): Promise<string[]> {
+  const uri = shown === undefined ? undefined : mock.Uri.file(path.join(temp, shown));
+  const selected = items.length > 1 ? items : undefined;
+  return copyLines("extension.copyTimelineDiffToLLM", [items[0], uri, "git-history", selected]);
+}
+
+/**
+ * Copied lines of a diff. The "index" line is left out: its hashes depend on the Git version.
+ */
+async function copyLines(command: string, args: unknown[]): Promise<string[]> {
+  const lines = await copy(command, args, "Git diff copied to clipboard.");
   return lines.filter(line => !line.startsWith("index "));
 }
 
@@ -163,6 +181,13 @@ function createNewDiff(file: string): string[] {
     "@@ -0,0 +1 @@",
     "+new",
   ];
+}
+
+/**
+ * Diff of a renamed file without other changes
+ */
+function createRenameDiff(from: string, to: string): string[] {
+  return [`diff --git a/${from} b/${to}`, "similarity index 100%", `rename from ${from}`, `rename to ${to}`];
 }
 
 const changedDiff = createDiff("a.txt", "old", "new");
@@ -303,14 +328,8 @@ test("copies a renamed file with its old name", async () => {
   openFolders(repo);
   git(repo, "mv", "a.txt", "c.txt");
 
-  assert.deepEqual(await copyDiff(createItem(path.join(repo, "c.txt"), 1)), [
-    "```diff",
-    "diff --git a/a.txt b/c.txt",
-    "similarity index 100%",
-    "rename from a.txt",
-    "rename to c.txt",
-    "```",
-  ]);
+  const expected = ["```diff", ...createRenameDiff("a.txt", "c.txt"), "```"];
+  assert.deepEqual(await copyDiff(createItem(path.join(repo, "c.txt"), 1)), expected);
 });
 
 test("copies only the selected file when its name has brackets", async () => {
@@ -362,6 +381,11 @@ test("copies the diff of a changed file in a submodule", async () => {
   const id = commit(path.dirname(file));
   openEditors({ textDiffs: [{ original: createSide(file, `${id}^`), modified: createSide(file, id) }] });
   assert.deepEqual(await copyDiff(), expected);
+
+  // Timeline of the file, the submodule and the workspace
+  for (const shown of ["main/libs/sub/a.txt", "main/libs/sub", undefined]) {
+    assert.deepEqual(await copyTimeline(shown, { id, timestamp: 1 }), expected);
+  }
 });
 
 test("copies changes of several repositories in one block", async () => {
@@ -578,10 +602,7 @@ test("copies the texts in a diff editor of another extension", async () => {
     "@@ -1 +0,0 @@",
     "-old",
     ...createNewDiff("docs/c.txt"),
-    "diff --git a/d.txt b/e.txt",
-    "similarity index 100%",
-    "rename from d.txt",
-    "rename to e.txt",
+    ...createRenameDiff("d.txt", "e.txt"),
     "",
     "",
     "# Repository: library-review",
@@ -612,5 +633,142 @@ test("copies nothing when the versions in a diff editor are unknown", async () =
       'VS Code does not say which versions this editor shows. Start the command from the "..." menu of the editor.',
     ]);
   }
+  assert.equal(await mock.env.clipboard.readText(), "before");
+});
+
+test("copies the timeline of a renamed file under its names at that time", async () => {
+  const repo = createRepo("history");
+  openFolders(repo);
+  const copyEntry = (file: string, id: string) => copyTimeline(`history/${file}`, { id, timestamp: 1 });
+  const first = git(repo, "rev-parse", "HEAD").trim();
+  write("history/a.txt", "new\n");
+  // Other file: never copied
+  write("history/b.txt", "other\n");
+  const changed = commit(repo);
+  git(repo, "mv", "a.txt", "c.txt");
+  const renamed = commit(repo);
+  write("history/c.txt", "newer\n");
+  const last = commit(repo);
+
+  const expected = new Map([
+    [first, createBlock(git(repo, "show", "--format=", first, "--", "a.txt"))],
+    [changed, ["```diff", ...changedDiff, "```"]],
+    [renamed, ["```diff", ...createRenameDiff("a.txt", "c.txt"), "```"]],
+    [last, ["```diff", ...createDiff("c.txt", "new", "newer"), "```"]],
+  ]);
+  for (const [id, lines] of expected) {
+    assert.deepEqual(await copyEntry("c.txt", id), lines);
+  }
+
+  // Copied file: its history starts with the other file
+  write("history/c.txt", "newest\n");
+  write("history/d.txt", "newer\n");
+  const copied = commit(repo);
+  const added = createBlock(git(repo, "show", "--format=", copied, "--", "d.txt"));
+  assert.deepEqual(await copyEntry("d.txt", copied), added);
+  assert.deepEqual(await copyEntry("d.txt", changed), expected.get(changed));
+
+  // Staged and uncommitted
+  git(repo, "mv", "d.txt", "e.txt");
+  write("history/e.txt", "unstaged\n");
+  assert.deepEqual(await copyEntry("e.txt", "index"), ["```diff", ...createRenameDiff("d.txt", "e.txt"), "```"]);
+  assert.deepEqual(
+    await copyEntry("e.txt", "working"),
+    ["```diff", ...createDiff("e.txt", "newer", "unstaged"), "```"]
+  );
+
+  // Old name in use again: other file
+  write("history/a.txt", "other\n");
+  write("history/c.txt", "staged\n");
+  git(repo, "add", ".");
+  const selected = [{ id: "index", timestamp: 2 }, { id: renamed, timestamp: 1 }];
+  const both = [...createRenameDiff("a.txt", "c.txt"), ...createDiff("c.txt", "newest", "staged")];
+  assert.deepEqual(await copyTimeline("history/c.txt", ...selected), ["```diff", ...both, "```"]);
+});
+
+test("copies a merge commit from the timeline", async () => {
+  const repo = createRepo("merge");
+  openFolders(repo);
+  git(repo, "checkout", "-b", "side");
+  git(repo, "mv", "a.txt", "c.txt");
+  commit(repo);
+  git(repo, "checkout", "-");
+  write("merge/b.txt", "new\n");
+  commit(repo);
+  git(repo, "merge", "side");
+
+  // No merge commit in "git log --follow"
+  const expected = ["```diff", ...createRenameDiff("a.txt", "c.txt"), "```"];
+  const item = { id: git(repo, "rev-parse", "HEAD").trim(), timestamp: 1 };
+  for (const shown of ["merge/c.txt", "merge", undefined]) {
+    assert.deepEqual(await copyTimeline(shown, item), expected);
+  }
+});
+
+test("copies several timeline entries, oldest first", async () => {
+  // Rebase: many commits in one second
+  const date = "2026-01-01T00:00:00Z";
+  process.env.GIT_COMMITTER_DATE = date;
+  const repo = createRepo("order");
+  openFolders(repo);
+  const file = write("order/docs/c.txt", "new\n");
+  const items = [commit(repo)];
+  for (const text of ["2", "3"]) {
+    fs.writeFileSync(file, `${text}\n`);
+    items.push(commit(repo));
+  }
+  delete process.env.GIT_COMMITTER_DATE;
+  const [first, second, third] = items.map(id => ({ id, timestamp: Date.parse(date) }));
+  const diffs = [createNewDiff("docs/c.txt"), createDiff("docs/c.txt", "new", "2"), createDiff("docs/c.txt", "2", "3")];
+
+  // Order of the clicks, not of the view
+  for (const shown of ["order/docs/c.txt", "order/docs", "order", undefined]) {
+    for (const selected of [[first, third, second], [third, second, first]]) {
+      assert.deepEqual(await copyTimeline(shown, ...selected), ["```diff", ...diffs.flat(), "```"]);
+    }
+  }
+  // Later timestamp: last, although first in the history
+  const late = { ...first, timestamp: first.timestamp + 1 };
+  const byTime = [diffs[1], diffs[2], diffs[0]];
+  assert.deepEqual(await copyTimeline("order", late, third, second), ["```diff", ...byTime.flat(), "```"]);
+
+  write("order/docs/c.txt", "4\n");
+  git(repo, "add", ".");
+  write("order/docs/c.txt", "5\n");
+  const now = Date.now();
+  const selected = [{ id: "working", timestamp: now }, third, { id: "index", timestamp: now }];
+  const latest = [diffs[2], createDiff("docs/c.txt", "3", "4"), createDiff("docs/c.txt", "4", "5")];
+  assert.deepEqual(await copyTimeline("order/docs/c.txt", ...selected), ["```diff", ...latest.flat(), "```"]);
+});
+
+test("copies timeline entries of repositories below the workspace folder", async () => {
+  const repos = ["one", "two"].map(name => createRepo(`projects/${name}`));
+  openFolders(path.join(temp, "projects"));
+  mock.repositories.push(...repos.map(repo => ({ rootUri: mock.Uri.file(repo) })));
+  // Same change in the same second: same commit id
+  write("projects/one/a.txt", "new\n");
+  write("projects/two/b.txt", "new\n");
+  const [first, second] = repos.map((repo, index) => ({ id: commit(repo), timestamp: index }));
+
+  assert.deepEqual(await copyTimeline(undefined, second, first), [
+    "```diff",
+    "# Repository: one",
+    ...changedDiff,
+    "",
+    "",
+    "# Repository: two",
+    ...createDiff("b.txt", "old", "new"),
+    "```",
+  ]);
+  mock.repositories.length = 0;
+});
+
+test("copies nothing when VS Code does not pass the timeline entry", async () => {
+  await mock.env.clipboard.writeText("before");
+  mock.messages.length = 0;
+  await mock.commands.executeCommand("extension.copyTimelineDiffToLLM", undefined, mock.Uri.file(temp), "git-history");
+  assert.deepEqual(mock.messages, [
+    "Copying from the Timeline needs VS Code 1.143 or newer. Open the entry and copy from the diff editor instead.",
+  ]);
   assert.equal(await mock.env.clipboard.readText(), "before");
 });

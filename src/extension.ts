@@ -9,6 +9,7 @@ import { fence } from "./fence";
 import {
   diffRepo, findGit, findRepo, formatDiffs, getRepoFolder, getSubmodules, Group, GROUPS, RepoCache, RepoDiff
 } from "./git";
+import { diffTimeline, TimelineItem } from "./timeline";
 
 export function activate(context: vscode.ExtensionContext) {
   const disposable = vscode.commands.registerCommand(
@@ -173,6 +174,23 @@ export function activate(context: vscode.ExtensionContext) {
     }
   );
   context.subscriptions.push(copyDiff);
+
+  const copyTimelineDiff = vscode.commands.registerCommand(
+    "extension.copyTimelineDiffToLLM",
+    async (item?: TimelineItem, uri?: vscode.Uri, _source?: string, items?: TimelineItem[]) => {
+      if (!item) {
+        vscode.window.showWarningMessage(
+          "Copying from the Timeline needs VS Code 1.143 or newer. "
+            + "Open the entry and copy from the diff editor instead."
+        );
+        return;
+      }
+      const cache: RepoCache = new Map();
+      const result = await diffTimeline(items ?? [item], uri, cache).catch((error: Error) => ({ diffs: [], error }));
+      await finishDiff(result, cache);
+    }
+  );
+  context.subscriptions.push(copyTimelineDiff);
 }
 
 /**

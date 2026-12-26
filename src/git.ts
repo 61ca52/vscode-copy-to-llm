@@ -25,18 +25,30 @@ export async function findGit(): Promise<string> {
   return gitPath;
 }
 
+interface GitApi {
+  git?: { path: string };
+  repositories?: { rootUri: vscode.Uri }[];
+}
+
 /**
- * Git path of the built-in Git extension, includes the "git.path" setting
+ * API of the built-in Git extension, undefined without Git support
  */
-async function gitFromExtension(): Promise<string | undefined> {
+async function getGitApi(): Promise<GitApi | undefined> {
   try {
     const extension = await vscode.extensions.getExtension("vscode.git")?.activate();
-    const file = extension?.getAPI(1).git.path;
-    return file && path.isAbsolute(file) ? file : undefined;
+    return extension?.getAPI(1);
   } catch {
     // Git support disabled: getAPI throws
     return undefined;
   }
+}
+
+/**
+ * Git path of the built-in Git extension, includes the "git.path" setting
+ */
+async function gitFromExtension(): Promise<string | undefined> {
+  const file = (await getGitApi())?.git?.path;
+  return file && path.isAbsolute(file) ? file : undefined;
 }
 
 /**
@@ -154,9 +166,12 @@ export async function findRepo(file: string, folder?: string, cache: RepoCache =
  * The folder itself or the nearest existing one above it
  */
 async function nearestFolder(folder: string): Promise<string> {
-  const isFolder = await fs.promises.stat(folder).then(stats => stats.isDirectory(), () => false);
   const parent = path.dirname(folder);
-  return isFolder || parent === folder ? folder : nearestFolder(parent);
+  return parent === folder || await isFolder(folder) ? folder : nearestFolder(parent);
+}
+
+export async function isFolder(file: string): Promise<boolean> {
+  return fs.promises.stat(file).then(stats => stats.isDirectory(), () => false);
 }
 
 /**
@@ -202,6 +217,33 @@ export async function getSubmodules(root: string): Promise<{ submodules: string[
     }
   }
   return { submodules, error };
+}
+
+/**
+ * Find the repository that contains a commit
+ */
+export async function findRepoOfCommit(id: string, cache: RepoCache): Promise<Repo> {
+  for await (const folder of getRepoFolders()) {
+    const hasCommit = await git(["cat-file", "-e", `${id}^{commit}`], folder).then(() => true, () => false);
+    if (hasCommit) {
+      return findRepo(folder, folder, cache);
+    }
+  }
+  throw new Error(`${id}: not in any repository`);
+}
+
+/**
+ * Folders of all known repositories: first those open in the Git extension, which can lie below a workspace folder,
+ * then the workspace folders with their submodules
+ */
+async function* getRepoFolders(): AsyncIterable<string> {
+  for (const { rootUri } of (await getGitApi())?.repositories ?? []) {
+    yield rootUri.fsPath;
+  }
+  for (const { uri } of vscode.workspace.workspaceFolders ?? []) {
+    yield uri.fsPath;
+    yield* (await getSubmodules(uri.fsPath)).submodules;
+  }
 }
 
 /**
@@ -287,6 +329,35 @@ export async function diffVersions(
     return { diff: await git(["stash", "show", "-p", "--include-untracked", ...DIFF_ARGS, to], root) };
   }
   return { diff: await diffTracked(root, [start, to], paths) };
+}
+
+/**
+ * Diff of a commit, for a merge to its first parent; no paths means the whole repository
+ */
+export async function diffCommit(root: string, id: string, paths: string[]): Promise<string> {
+  return git(["show", "--format=", "-m", "--first-parent", ...DIFF_ARGS, id, "--", ...paths], root);
+}
+
+/**
+ * Paths of a file by commit: its name at that time, for a rename the old and the new one. Merge commits are missing.
+ */
+export async function getPathHistory(root: string, file: string): Promise<Map<string, string[]>> {
+  const paths = new Map<string, string[]>();
+  const log = await git(["log", ...DIFF_ARGS, "--follow", "--name-status", "-z", "--format=%H", "--", file], root);
+  // <commit> <status> <path>, renamed: R<similarity> <old path> <path>, copied: C<similarity> <other file> <path>
+  const entries = log.matchAll(/([0-9a-f]{40,64})\0\n(?:R\d+\0([^\0]+)|C\d+\0[^\0]+|[A-Z])\0([^\0]+)/g);
+  for (const [, id, oldPath, newPath] of entries) {
+    paths.set(id, oldPath === undefined ? [newPath] : [oldPath, newPath]);
+  }
+  return paths;
+}
+
+/**
+ * Commits with their ancestors since a time in milliseconds, parents first
+ */
+export async function getHistory(root: string, commits: string[], since: number): Promise<string[]> {
+  const maxAge = `--max-age=${Math.floor(since / 1000)}`;
+  return (await git(["rev-list", "--topo-order", "--reverse", maxAge, ...commits], root)).split("\n");
 }
 
 /**

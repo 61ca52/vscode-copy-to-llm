@@ -35,9 +35,19 @@
       {
         "command": "extension.copyDiffToLLM",
         "title": "Copy Git Diff to LLM"
+      },
+      {
+        "command": "extension.copyTimelineDiffToLLM",
+        "title": "Copy Git Diff to LLM"
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "extension.copyTimelineDiffToLLM",
+          "when": "false"
+        }
+      ],
       "explorer/context": [
         {
           "command": "extension.copyToLLM",
@@ -97,6 +107,13 @@
           "command": "extension.copySelectionToLLM",
           "group": "z_commands",
           "when": "editorHasSelection"
+        }
+      ],
+      "timeline/item/context": [
+        {
+          "command": "extension.copyTimelineDiffToLLM",
+          "group": "z_commands",
+          "when": "timelineItem =~ /git:(file|folder|workspace):(commit|index|working)\\b/"
         }
       ]
     },

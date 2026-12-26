@@ -51,9 +51,16 @@ export const env = {
   },
 };
 
+/**
+ * Repositories that the Git extension has open
+ */
+export const repositories: { rootUri: vscode.Uri }[] = [];
+
 export const extensions = {
-  // No Git extension: Git from PATH
-  getExtension: (): undefined => undefined,
+  getExtension: (): Pick<vscode.Extension<unknown>, "activate"> => ({
+    // Without "git": Git from PATH
+    activate: async () => ({ getAPI: () => ({ repositories }) }),
+  }),
 };
 
 export const Uri = {

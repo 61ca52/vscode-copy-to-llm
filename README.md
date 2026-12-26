@@ -91,6 +91,13 @@ In a diff editor, the command copies the difference that the editor shows: a com
 
 In editors of other extensions, new and deleted files can be missing. A message then says how many files were copied.
 
+In the Timeline view, the command copies what the selected entries changed in the file or folder shown there, or in the whole workspace. This needs VS Code 1.143 or newer.
+
+1. Right-click a file or folder in the Explorer and choose "Open Timeline".
+2. Select one or more entries, right-click one of them and choose "Copy Git Diff to LLM".
+
+Several changes are copied oldest first, so that they can be applied in this order. If the file was renamed later, the diff shows its name from that time. VS Code lists "Uncommitted Changes" only if the setting `git.timeline.showUncommitted` is on.
+
 ### Keyboard shortcut
 
 To start "Copy to LLM" with a key, run **Preferences: Open Keyboard Shortcuts (JSON)** from the Command Palette and add a binding to `keybindings.json`:
