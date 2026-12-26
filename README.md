@@ -32,7 +32,7 @@ Streamline your workflow with LLMs using this powerful VS Code extension!
 - **Clipboard Support:** Quickly copy files, folders, selections and Git diffs to your clipboard.
 - **New Document Creation:** Open compiled content in a new VS Code document for easy editing and review.
 - **Copy Selection:** Copy one or more highlighted code blocks, each annotated as `file.ts:5-10` and fenced with the proper language ID.
-- **Copy Git Diff:** Grab the staged and unstaged changes of selected files together, even in submodules, and format them as a single diff block. Untracked files are included.
+- **Copy Git Diff:** Grab the staged, unstaged or untracked changes of files, folders, groups and repositories in the Source Control view, even in submodules, and format them as a single diff block.
 
 ## Installation
 
@@ -68,10 +68,21 @@ Alternatively, you can install the extension from the [Visual Studio Code Market
 4. Preview opens (if enabled) and your clipboard contains the combined snippet.
 
 ### Copy Git Diff
-1. In the Source Control view, select changed files (or leave none to diff the entire workspace).  
-2. Right-click "Copy Git Diff to LLM" (for the entire workspace, use the Command Palette).
-3. Diffs from submodules are automatically included and grouped.  
-4. Preview opens (if enabled) and your clipboard holds a single ````diff```` block.
+"Copy Git Diff to LLM" is in the context menu of every item in the Source Control view and copies exactly the changes of that item:
+
+| Item | Copied changes |
+| --- | --- |
+| File under "Staged Changes" | Only its staged changes |
+| File under "Changes" or "Untracked Changes" | Only its unstaged changes; an untracked file as a new file |
+| File under "Merge Changes" | Difference to the last commit, with the conflict markers |
+| Folder in the tree view, or a whole group | The same for all its files |
+| Repository, in the section "Repositories" or in the "..." menu | All staged, unstaged and untracked changes together, including those of initialized submodules |
+
+1. Select one or more items of the same kind. They can belong to different groups, submodules and workspace folders.
+2. Right-click one of them and choose "Copy Git Diff to LLM". In the Command Palette, the same command copies all changes of every workspace folder.
+3. Preview opens (if enabled) and your clipboard holds a single ````diff```` block.
+
+The changes of the first workspace folder come first. Above those of a submodule or another repository stands a line with its path, such as `# Submodule: libs/sub`. If a repository has staged and unstaged parts, the lines `# Staged changes` and `# Unstaged changes` separate them. Apply the staged part first.
 
 ### Keyboard shortcut
 

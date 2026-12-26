@@ -1,0 +1,404 @@
+/**
+ * Everything around Git: the binary, repositories and submodules, creating and formatting diffs
+ */
+import * as fs from "fs";
+import * as path from "path";
+import * as vscode from "vscode";
+import { execFile } from "child_process";
+import { promisify } from "util";
+import { fence } from "./fence";
+
+const execFileAsync = promisify(execFile);
+
+let gitPath: string | undefined;
+
+/**
+ * Find the Git binary once and return its absolute path.
+ * With a bare name, Node on Windows prefers a git.exe in the workspace.
+ */
+export async function findGit(): Promise<string> {
+  gitPath ??= await gitFromExtension() ?? await gitFromPath();
+  if (!gitPath) {
+    throw new Error('Git not found. Install Git or set "git.path".');
+  }
+  return gitPath;
+}
+
+/**
+ * Git path of the built-in Git extension, includes the "git.path" setting
+ */
+async function gitFromExtension(): Promise<string | undefined> {
+  try {
+    const extension = await vscode.extensions.getExtension("vscode.git")?.activate();
+    const file = extension?.getAPI(1).git.path;
+    return file && path.isAbsolute(file) ? file : undefined;
+  } catch {
+    // Git support disabled: getAPI throws
+    return undefined;
+  }
+}
+
+/**
+ * First Git binary in an absolute PATH folder outside the workspace
+ */
+async function gitFromPath(): Promise<string | undefined> {
+  const name = process.platform === "win32" ? "git.exe" : "git";
+  for (const entry of (process.env.PATH ?? "").split(path.delimiter)) {
+    // Quotes: allowed in Windows PATH
+    const folder = entry.replace(/^"(.*)"$/, "$1");
+    const file = path.resolve(folder, name);
+    if (!path.isAbsolute(folder) || vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file))) {
+      continue;
+    }
+    try {
+      await fs.promises.access(file, fs.constants.X_OK);
+      if ((await fs.promises.stat(file)).isFile()) {
+        return file;
+      }
+    } catch {
+      // Missing or not executable
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Options before every subcommand: a path is never a pattern, and user settings do not change the output
+ */
+const GIT_ARGS = [
+  "--literal-pathspecs",
+  "-c", "core.quotepath=false",
+  "-c", "diff.suppressBlankEmpty=false",
+  "-c", "log.showSignature=false",
+  "-c", "log.showRoot=true",
+  "-c", "log.diffMerges=separate",
+];
+
+/**
+ * Options of every call that prints a diff, override user settings such as color.ui and diff.noprefix
+ */
+export const DIFF_ARGS = [
+  "--no-ext-diff",
+  "--no-textconv",
+  "--no-color",
+  "--no-relative",
+  "--submodule=short",
+  // Submodule: only a moved commit, its changes have their own diff
+  "--ignore-submodules=dirty",
+  "-M",
+  "-U3",
+  "--inter-hunk-context=0",
+  "--src-prefix=a/",
+  "--dst-prefix=b/",
+];
+
+/**
+ * Safely execute a git command with proper argument handling (no shell injection).
+ * An exit code outside ok throws an error with the folder and the reason.
+ */
+export async function git(args: string[], cwd: string, ok = [0]): Promise<string> {
+  try {
+    // -C instead of cwd: VS Code blocks UNC folders in cwd, Git returns them for network drives
+    const { stdout } = await execFileAsync(await findGit(), ["-C", cwd, ...GIT_ARGS, ...args], { maxBuffer: Infinity });
+    return stdout;
+  } catch (err: any) {
+    if (ok.includes(err.code)) {
+      return err.stdout;
+    }
+    // Skip warnings: Git prints "LF will be replaced by CRLF" before the error
+    const lines: string[] = (err.stderr || err.message).trim().split("\n");
+    const reason = lines.find(line => !line.startsWith("warning:")) ?? lines[0];
+    err.message = `${cwd}: ${reason}`;
+    throw err;
+  }
+}
+
+interface Repo {
+  root: string;
+  // File inside repository, with slashes
+  path: string;
+  submodule: boolean;
+}
+
+/**
+ * Output of the repository lookup per folder, for one command
+ */
+export type RepoCache = Map<string, Promise<string>>;
+
+/**
+ * Find the repository of a file. Git runs in folder, by default the nearest existing folder above the file.
+ * Pass a workspace folder or repository root as folder too: its parent belongs to another repository or to none.
+ */
+export async function findRepo(file: string, folder?: string, cache: RepoCache = new Map()): Promise<Repo> {
+  const cwd = folder ?? await nearestFolder(path.dirname(file));
+  let lookup = cache.get(cwd);
+  if (!lookup) {
+    lookup = git(["rev-parse", "--show-toplevel", "--show-prefix", "--show-superproject-working-tree"], cwd);
+    cache.set(cwd, lookup);
+  }
+  const [root, prefix, superproject] = (await lookup).split("\n");
+
+  // Case as in file: Git prints case on disk, index can differ
+  const end = toSlashes(`${cwd}/`).slice(-prefix.length);
+  const inside = end.toLowerCase() === prefix.toLowerCase() ? end : prefix;
+  return {
+    root: path.resolve(root),
+    // Not relative to root: Git resolves symlinks and subst drives there
+    path: inside + toSlashes(path.relative(cwd, file)),
+    submodule: Boolean(superproject),
+  };
+}
+
+/**
+ * The folder itself or the nearest existing one above it
+ */
+async function nearestFolder(folder: string): Promise<string> {
+  const isFolder = await fs.promises.stat(folder).then(stats => stats.isDirectory(), () => false);
+  const parent = path.dirname(folder);
+  return isFolder || parent === folder ? folder : nearestFolder(parent);
+}
+
+/**
+ * Nearest folder with ".git" above a file of the Source Control view, otherwise the root of the drive.
+ * As folder for findRepo, it saves a Git process for every other folder of the repository.
+ */
+export function getRepoFolder(file: string, cache: Map<string, string>): string {
+  const folder = path.dirname(file);
+  let repoFolder = cache.get(folder);
+  if (repoFolder === undefined) {
+    const isLast = folder === file || fs.existsSync(path.join(folder, ".git"));
+    repoFolder = isLast ? folder : getRepoFolder(folder, cache);
+    cache.set(folder, repoFolder);
+  }
+  return repoFolder;
+}
+
+function toSlashes(file: string): string {
+  return file.split(path.sep).join("/");
+}
+
+/**
+ * Roots of all initialized submodules, including nested ones. With an error, the list is incomplete.
+ */
+export async function getSubmodules(root: string): Promise<{ submodules: string[]; error?: Error }> {
+  let stdout: string;
+  let error: Error | undefined;
+  try {
+    stdout = await git(["submodule", "status", "--recursive"], root);
+  } catch (err: any) {
+    // Git stops at a broken submodule: keep those listed before
+    stdout = err.stdout ?? "";
+    error = err;
+  }
+
+  const submodules: string[] = [];
+  // <state><sha> <path> (<ref>), state "-": not initialized
+  for (const [, state, name] of stdout.matchAll(/^([ +U])[0-9a-f]+ (.+?)(?: \([^ ]+\))?$/gm)) {
+    const submodule = path.resolve(root, name);
+    // "U" (conflict): maybe not initialized, without .git Git finds parent repository
+    if (state !== "U" || fs.existsSync(path.join(submodule, ".git"))) {
+      submodules.push(submodule);
+    }
+  }
+  return { submodules, error };
+}
+
+/**
+ * Groups of the Source Control view: ids in the order of "resourceGroupType"
+ */
+export const GROUPS = ["merge", "index", "workingTree", "untracked"] as const;
+
+/**
+ * Group of the changes to copy, "all" for staged and unstaged changes together
+ */
+export type Group = typeof GROUPS[number] | "all";
+
+/**
+ * Diff of one repository from the paths of each group; the group "all" without paths means all changes.
+ * Staged changes come before unstaged ones, so that both can be applied. With an error, the diff is incomplete.
+ */
+export async function diffRepo(root: string, groups: Map<Group, Set<string>>): Promise<{ diff: string; error?: Error }> {
+  const diffs = { all: "", merge: "", index: "", workingTree: "", untracked: "" };
+  let error: Error | undefined;
+  for (const [group, paths] of groups) {
+    const result = await diffGroup(root, group, [...paths]);
+    diffs[group] = result.diff;
+    error ??= result.error;
+  }
+
+  // Against HEAD: first, a title above would be wrong
+  const combined = diffs.all + diffs.merge;
+  const staged = diffs.index;
+  const unstaged = diffs.workingTree + diffs.untracked;
+  if (!staged || !unstaged) {
+    return { diff: combined + staged + unstaged, error };
+  }
+  const parts = [combined, `# Staged changes\n${staged}`, `# Unstaged changes\n${unstaged}`];
+  return { diff: parts.filter(Boolean).join("\n"), error };
+}
+
+/**
+ * Diff of one group; no paths means the whole repository. With an error, the diff is incomplete.
+ */
+async function diffGroup(root: string, group: Group, paths: string[]): Promise<{ diff: string; error?: Error }> {
+  switch (group) {
+    case "merge":
+      // Without HEAD: combined format, no tool applies it
+      return { diff: await diffTracked(root, [await getHead(root)], paths) };
+    case "index":
+      return { diff: await diffTracked(root, ["--cached"], paths) };
+    case "untracked":
+      return diffUntracked(root, paths);
+    default: {
+      const tracked = await diffTracked(root, group === "all" ? [await getHead(root)] : [], paths);
+      // Git extension lists untracked files here too by default
+      const { diff, error } = await diffUntracked(root, await getUntracked(root, paths));
+      return { diff: tracked + diff, error };
+    }
+  }
+}
+
+/**
+ * Id of the last commit, before the first commit that of the empty tree
+ */
+async function getHead(cwd: string): Promise<string> {
+  // 1: no commit yet
+  const head = await git(["rev-parse", "--verify", "--quiet", "HEAD"], cwd, [0, 1]);
+  return (head || await git(["hash-object", "-t", "tree", "/dev/null"], cwd)).trim();
+}
+
+/**
+ * Changes of tracked files. The target is "--cached", a commit or, for unstaged changes, empty.
+ */
+async function diffTracked(cwd: string, target: string[], paths: string[]): Promise<string> {
+  const oldPaths = paths.length > 0 ? await getOldPaths(cwd, target) : new Map<string, string>();
+  const groups = paths.map(file => {
+    const oldPath = oldPaths.get(file);
+    // Without old path, Git reports a new file
+    return oldPath === undefined ? [file] : [oldPath, file];
+  });
+  let diff = "";
+  for (const list of splitPaths(groups)) {
+    diff += await git(["diff", ...DIFF_ARGS, ...target, "--", ...list], cwd);
+  }
+  return diff;
+}
+
+/**
+ * Old path of each renamed file, by new path
+ */
+async function getOldPaths(cwd: string, target: string[]): Promise<Map<string, string>> {
+  const oldPaths = new Map<string, string>();
+  const fields = (await git(["diff", ...DIFF_ARGS, "--name-status", "-z", ...target, "--"], cwd)).split("\0");
+  // <status> <path>, renamed: R<similarity> <old path> <new path>
+  for (let i = 0; i < fields.length; i += 2) {
+    if (fields[i].startsWith("R")) {
+      oldPaths.set(fields[i + 2], fields[i + 1]);
+      i++;
+    }
+  }
+  return oldPaths;
+}
+
+/**
+ * Untracked files among the paths; no paths means the whole repository
+ */
+async function getUntracked(cwd: string, paths: string[]): Promise<string[]> {
+  let names = "";
+  for (const list of splitPaths(paths.map(file => [file]))) {
+    names += await git(["ls-files", "--others", "--exclude-standard", "-z", "--", ...list], cwd);
+  }
+  // "/" at end: other repository inside this one
+  return names.split("\0").filter(name => name && !name.endsWith("/"));
+}
+
+/**
+ * Untracked files as new files. With an error, the diff is incomplete.
+ */
+async function diffUntracked(cwd: string, files: string[]): Promise<{ diff: string; error?: Error }> {
+  let error: Error | undefined;
+  const diffFile = async (file: string) => {
+    // "-": stdin, Git waits forever
+    const args = ["--no-index", "--", "/dev/null", file === "-" ? "./-" : file];
+    // 1: differences found
+    const diff = await git(["diff", ...DIFF_ARGS, ...args], cwd, [0, 1]).catch((err: Error) => {
+      // Locked file: keep other files
+      error ??= err;
+      return "";
+    });
+    if (!diff) {
+      // Also 1: file gone, link to folder
+      error ??= new Error(`${cwd}: cannot read ${file}`);
+    }
+    return diff;
+  };
+
+  let diff = "";
+  const batchSize = 8;
+  for (let i = 0; i < files.length; i += batchSize) {
+    diff += (await Promise.all(files.slice(i, i + batchSize).map(diffFile))).join("");
+  }
+  return { diff, error };
+}
+
+/**
+ * Split groups of paths into lists that fit on a command line. A group stays in one list.
+ * Without groups, there is one empty list: one call for all files.
+ * Windows allows 32,767 characters, including the program and its options.
+ */
+function splitPaths(groups: string[][]): string[][] {
+  const lists: string[][] = [];
+  let free = 0;
+  for (const group of groups) {
+    // Quotes and space around each path
+    const length = group.join('" "').length + 3;
+    if (length > free) {
+      lists.push([]);
+      free = 30000;
+    }
+    lists[lists.length - 1].push(...group);
+    free -= length;
+  }
+  return lists.length > 0 ? lists : [[]];
+}
+
+export interface RepoDiff {
+  root: string;
+  submodule: boolean;
+  diff: string;
+}
+
+/**
+ * Join the diffs of several repositories in one code block. The repository of the first workspace folder comes first
+ * and has no header, because a diff below a header belongs to that repository.
+ */
+export async function formatDiffs(parts: RepoDiff[], cache?: RepoCache): Promise<string> {
+  const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  // No repository: header for every diff
+  const mainRoot = folder !== undefined
+    ? await findRepo(folder, folder, cache).then(repo => repo.root, () => undefined)
+    : undefined;
+
+  const main = parts.filter(({ root }) => root === mainRoot).map(({ diff }) => diff);
+  const others = parts.filter(({ root }) => root !== mainRoot).map(({ root, submodule, diff }) => {
+    const kind = submodule ? "Submodule" : "Repository";
+    return `# ${kind}: ${getRepoLabel(root, mainRoot)}\n${diff}`;
+  });
+  return fence([...main, ...others].join("\n\n"), "diff");
+}
+
+/**
+ * Path of a repository for its header, mainRoot is the repository of the first workspace folder
+ */
+function getRepoLabel(root: string, mainRoot?: string): string {
+  const folder = vscode.workspace.workspaceFolders?.find(({ uri }) => !path.relative(uri.fsPath, root));
+  if (folder) {
+    return folder.name;
+  }
+  let label = vscode.workspace.asRelativePath(root);
+  // Absolute: outside every workspace folder
+  if (path.isAbsolute(label) && mainRoot) {
+    label = toSlashes(path.relative(mainRoot, root));
+  }
+  return path.isAbsolute(label) || label.startsWith("..") ? path.basename(root) : label;
+}

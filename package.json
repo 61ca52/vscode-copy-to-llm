@@ -52,6 +52,27 @@
           "when": "scmProvider == git"
         }
       ],
+      "scm/sourceControl": [
+        {
+          "command": "extension.copyDiffToLLM",
+          "group": "z_commands",
+          "when": "scmProvider == git"
+        }
+      ],
+      "scm/resourceGroup/context": [
+        {
+          "command": "extension.copyDiffToLLM",
+          "group": "z_commands",
+          "when": "scmProvider == git"
+        }
+      ],
+      "scm/resourceFolder/context": [
+        {
+          "command": "extension.copyDiffToLLM",
+          "group": "z_commands",
+          "when": "scmProvider == git"
+        }
+      ],
       "scm/resourceState/context": [
         {
           "command": "extension.copyDiffToLLM",
