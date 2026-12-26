@@ -4,7 +4,7 @@ import * as path from "path";
 import * as vscode from "vscode";
 import { Minimatch } from "minimatch";
 import { execFile } from "child_process";
-import { promisify } from "util";
+import { promisify, TextDecoder } from "util";
 
 const execFileAsync = promisify(execFile);
 
@@ -557,7 +557,11 @@ async function copySelectedToLLM(uris: vscode.Uri[]) {
   // Process individual files
   for (const file of files) {
     try {
-      const fileContent = await fs.promises.readFile(file.fsPath, "utf-8");
+      const fileContent = await readText(file);
+      if (fileContent === undefined) {
+        counts.skipped++;
+        continue;
+      }
       const label = getDisplayPath(file.fsPath);
       content += `${label}:\n${fence(fileContent)}\n\n`;
       counts.copied++;
@@ -581,11 +585,15 @@ async function copyFolderToLLM(uris: vscode.Uri[]) {
 }
 
 async function copyFileToClipboard(filePath: string) {
-  let fileContent: string;
+  let fileContent: string | undefined;
   try {
-    fileContent = await fs.promises.readFile(filePath, "utf-8");
+    fileContent = await readText(vscode.Uri.file(filePath));
   } catch (err: any) {
     vscode.window.showErrorMessage(`Cannot read file: ${err.message}`);
+    return;
+  }
+  if (fileContent === undefined) {
+    vscode.window.showErrorMessage("Cannot read file: VS Code cannot open it as text");
     return;
   }
   const label = getDisplayPath(filePath);
@@ -680,7 +688,11 @@ async function generateContent(
   let content = "";
   for (const file of files) {
     try {
-      const fileContent = await fs.promises.readFile(file, "utf-8");
+      const fileContent = await readText(vscode.Uri.file(file));
+      if (fileContent === undefined) {
+        counts.skipped++;
+        continue;
+      }
       const label = getDisplayPath(file, basePath);
       content += `${label}:\n${fence(fileContent)}\n\n`;
       counts.copied++;
@@ -689,6 +701,39 @@ async function generateContent(
     }
   }
   return content;
+}
+
+/**
+ * Return the text of a file, including unsaved changes, or undefined if VS Code cannot open it as text.
+ * An unreadable file throws an error.
+ */
+async function readText(uri: vscode.Uri): Promise<string | undefined> {
+  const unsaved = vscode.workspace.textDocuments.find(document =>
+    // Not toString: on Windows, case can differ
+    document.isDirty && document.uri.scheme === uri.scheme && !path.relative(document.uri.fsPath, uri.fsPath)
+  );
+  if (unsaved) {
+    return unsaved.getText();
+  }
+
+  const bytes = await fs.promises.readFile(uri.fsPath);
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    // NUL: UTF-16 or binary
+    if (!text.includes("\0")) {
+      return text;
+    }
+  } catch {
+    // Not UTF-8
+  }
+
+  try {
+    // Detects UTF-16, applies "files.encoding", too slow for every file
+    return (await vscode.workspace.openTextDocument(uri)).getText();
+  } catch {
+    // Binary or over 50 MB
+    return undefined;
+  }
 }
 
 /**
