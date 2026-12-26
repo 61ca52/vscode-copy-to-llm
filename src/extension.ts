@@ -535,6 +535,8 @@ async function copySelectedToLLM(uris: vscode.Uri[], document?: vscode.TextDocum
   const directories: vscode.Uri[] = [];
   const files: vscode.Uri[] = [];
   const counts: CopyCounts = { copied: 0, skipped: 0 };
+  // Absolute paths: selected folders and files can overlap
+  const copied = new Set<string>();
 
   for (const uri of uris) {
     try {
@@ -561,14 +563,22 @@ async function copySelectedToLLM(uris: vscode.Uri[], document?: vscode.TextDocum
     counts.copied++;
   }
 
+  // filter: drive root ends with separator
+  const depth = (dir: vscode.Uri) => dir.fsPath.split(path.sep).filter(Boolean).length;
+  // Outer first: longer path in label
+  directories.sort((a, b) => depth(a) - depth(b));
+
   // Process directories
   for (const dir of directories) {
     const dirFiles = await getFilesByExtensions(dir.fsPath, counts);
-    content += await generateContent(dir.fsPath, dirFiles, counts);
+    content += await generateContent(dir.fsPath, dirFiles, counts, copied);
   }
 
   // Process individual files
   for (const file of files) {
+    if (copied.has(file.fsPath)) {
+      continue;
+    }
     try {
       const fileContent = await readText(file);
       if (fileContent === undefined) {
@@ -577,6 +587,7 @@ async function copySelectedToLLM(uris: vscode.Uri[], document?: vscode.TextDocum
       }
       const label = getDisplayPath(file);
       content += `${label}:\n${fence(fileContent)}\n\n`;
+      copied.add(file.fsPath);
       counts.copied++;
     } catch {
       counts.skipped++;
@@ -669,12 +680,16 @@ async function getFilesByExtensions(dirPath: string, counts: CopyCounts): Promis
 async function generateContent(
   basePath: string,
   files: string[],
-  counts: CopyCounts
+  counts: CopyCounts,
+  copied: Set<string>
 ): Promise<string> {
   let content = "";
   for (const file of files) {
     try {
       const uri = vscode.Uri.file(file);
+      if (copied.has(uri.fsPath)) {
+        continue;
+      }
       const fileContent = await readText(uri);
       if (fileContent === undefined) {
         counts.skipped++;
@@ -682,6 +697,7 @@ async function generateContent(
       }
       const label = getDisplayPath(uri, basePath);
       content += `${label}:\n${fence(fileContent)}\n\n`;
+      copied.add(uri.fsPath);
       counts.copied++;
     } catch {
       counts.skipped++;
