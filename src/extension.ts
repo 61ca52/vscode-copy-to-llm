@@ -297,7 +297,8 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.window.showWarningMessage("No active editor");
         return;
       }
-      if (editor.selections.every((sel: vscode.Selection) => sel.isEmpty)) {
+      const selections = editor.selections.filter((sel: vscode.Selection) => !sel.isEmpty);
+      if (selections.length === 0) {
         vscode.window.showWarningMessage("Select text first");
         return;
       }
@@ -306,9 +307,11 @@ export function activate(context: vscode.ExtensionContext) {
       const langId = doc.languageId || "";
       const filePath = getDisplayPath(doc.fileName);
 
-      const blocks = editor.selections.map((sel: vscode.Selection) => {
+      const blocks = selections.map((sel: vscode.Selection) => {
         const text = doc.getText(sel);
-        const lines = `${sel.start.line + 1}-${sel.end.line + 1}`;
+        // Whole lines selected: ends at start of next line
+        const lastLine = sel.end.character === 0 && !sel.isSingleLine ? sel.end.line : sel.end.line + 1;
+        const lines = `${sel.start.line + 1}-${lastLine}`;
         return `${filePath}:${lines}\n${fence(text, langId)}`;
       });
 
