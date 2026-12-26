@@ -698,18 +698,19 @@ export function toWorkspaceEdit({ changes }: Plan): vscode.WorkspaceEdit {
   for (const { uri, from, before, after } of changes) {
     if (after === undefined) {
       edit.deleteFile(uri);
-      continue;
-    }
-    if (before === undefined) {
+    } else if (before === undefined) {
       const eol = vscode.workspace.getConfiguration("files", uri).get<string>("eol", "auto");
       edit.createFile(uri, { contents: Buffer.from(after.replace(/\n/g, eol === "auto" ? os.EOL : eol)) });
-      continue;
-    }
-    if (from) {
+    } else if (from) {
       edit.renameFile(from, uri);
+      // File exists: only skips version check. New name open before: VS Code would refuse text edit
+      edit.createFile(uri, { ignoreIfExists: true });
     }
-    if (before !== after) {
-      edit.replace(uri, ...getReplacement(before, after));
+  }
+  // Together at end, empty if text stays: otherwise one undo skips closed files
+  for (const { uri, before, after } of changes) {
+    if (after !== undefined) {
+      edit.replace(uri, ...getReplacement(before ?? after, after));
     }
   }
   return edit;

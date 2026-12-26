@@ -43,6 +43,17 @@
       {
         "command": "extension.copyRevisionDiffToLLM",
         "title": "Copy Commit, Branch or Stash Diff to LLM"
+      },
+      {
+        "command": "extension.pasteFromLLM",
+        "title": "Paste from LLM"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "extension.pasteFromLLM",
+        "key": "ctrl+k ctrl+v",
+        "mac": "cmd+k cmd+v"
       }
     ],
     "menus": {
@@ -57,6 +68,11 @@
           "command": "extension.copyToLLM",
           "group": "z_commands",
           "when": "explorerResourceIsFolder || resourceScheme == 'file'"
+        },
+        {
+          "command": "extension.pasteFromLLM",
+          "group": "z_commands",
+          "when": "explorerResourceIsFolder || resourceScheme == 'file'"
         }
       ],
       "scm/title": [
@@ -69,6 +85,11 @@
           "command": "extension.copyRevisionDiffToLLM",
           "group": "z_commands",
           "when": "scmProvider == git"
+        },
+        {
+          "command": "extension.pasteFromLLM",
+          "group": "z_commands",
+          "when": "scmProvider == git"
         }
       ],
       "scm/sourceControl": [
@@ -79,6 +100,11 @@
         },
         {
           "command": "extension.copyRevisionDiffToLLM",
+          "group": "z_commands",
+          "when": "scmProvider == git"
+        },
+        {
+          "command": "extension.pasteFromLLM",
           "group": "z_commands",
           "when": "scmProvider == git"
         }
@@ -121,6 +147,11 @@
           "command": "extension.copySelectionToLLM",
           "group": "z_commands",
           "when": "editorHasSelection"
+        },
+        {
+          "command": "extension.pasteFromLLM",
+          "group": "z_commands",
+          "when": "!editorReadonly"
         }
       ],
       "timeline/item/context": [
@@ -216,6 +247,11 @@
           "type": "boolean",
           "default": true,
           "description": "Open a new editor tab showing the formatted content after copying."
+        },
+        "copyToLLM.confirmPaste": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the changes and ask before \"Paste from LLM\" applies them."
         },
         "copyToLLM.ignore": {
           "type": "array",

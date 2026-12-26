@@ -9,6 +9,7 @@ import { fence } from "./fence";
 import {
   diffRepo, findGit, findRepo, findRepos, formatDiffs, getRepoFolder, Group, GROUPS, RepoCache, RepoDiff
 } from "./git";
+import { getPreviewText, pasteFromLLM, PREVIEW_SCHEME } from "./pasteCommand";
 import { diffRevision } from "./revision";
 import { diffTimeline, TimelineItem } from "./timeline";
 
@@ -193,6 +194,12 @@ export function activate(context: vscode.ExtensionContext) {
     }
   );
   context.subscriptions.push(copyRevisionDiff);
+
+  const paste = vscode.commands.registerCommand("extension.pasteFromLLM", pasteFromLLM);
+  const previewTexts = vscode.workspace.registerTextDocumentContentProvider(PREVIEW_SCHEME, {
+    provideTextDocumentContent: getPreviewText,
+  });
+  context.subscriptions.push(paste, previewTexts);
 }
 
 /**

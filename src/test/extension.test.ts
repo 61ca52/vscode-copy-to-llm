@@ -111,7 +111,7 @@ function createSide(file: string, ref: string) {
  */
 function openEditors(...inputs: unknown[]) {
   const groups = inputs.map(input => ({ activeTab: { label: "Commit (5 files)", input } as vscode.Tab }));
-  mock.window.tabGroups = { activeTabGroup: groups[0], all: groups };
+  Object.assign(mock.window.tabGroups, { activeTabGroup: groups[0], all: groups });
 }
 
 /**

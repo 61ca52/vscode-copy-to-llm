@@ -211,7 +211,8 @@ async function check(
 }
 
 async function apply(plan: paste.Plan): Promise<void> {
-  await mock.workspace.applyEdit(paste.toWorkspaceEdit(plan) as unknown as mock.WorkspaceEdit);
+  const edit = paste.toWorkspaceEdit(plan) as unknown as mock.WorkspaceEdit;
+  assert.equal(await mock.workspace.applyEdit(edit, { isRefactoring: true }), true);
 }
 
 test("finds files outside of a workspace folder in its repository", async () => {
@@ -546,7 +547,7 @@ test("reads unsaved text and converts line endings", async () => {
   write("unsaved/a.txt");
   write("unsaved/b.txt", "one\r\nold\r\n");
   openFolders({ unsaved: "unsaved" });
-  mock.workspace.textDocuments = [mock.createDocument(toUri("unsaved/a.txt"), "plaintext", "unsaved\r\nold")];
+  mock.workspace.textDocuments = [mock.createDocument(toUri("unsaved/a.txt"), "plaintext", "unsaved\r\nold", true)];
   await check([{ kind: "diff", from: "a.txt", to: "a.txt", hunks: [{ lines: ["-old", "+new"] }] }], {
     changes: [["unsaved/a.txt", "unsaved\nold", "unsaved\nnew"]],
   });
@@ -793,7 +794,7 @@ function createEdits(before?: string, after?: string, from?: string): unknown[] 
     assert.equal(edit.file, uri.fsPath);
     switch (edit.kind) {
       case "create":
-        return ["create", Buffer.from(edit.contents).toString()];
+        return edit.ignoreIfExists ? ["keep"] : ["create", Buffer.from(edit.contents ?? "").toString()];
       case "delete":
         return ["delete"];
       case "rename":
@@ -808,14 +809,36 @@ function createEdits(before?: string, after?: string, from?: string): unknown[] 
 
 test("creates an edit for each kind of change", () => {
   assert.deepEqual(createEdits("old\n"), [["delete"]]);
-  assert.deepEqual(createEdits("old\n", "old\n", "b.txt"), [["rename", "b.txt"]]);
-  assert.deepEqual(createEdits("old\n", "new\n", "b.txt"), [["rename", "b.txt"], ["replace", 0, 0, 1, 0, "new\n"]]);
+  // Empty text edit: one undo takes back all files
+  const renamed = [["rename", "b.txt"], ["keep"]];
+  assert.deepEqual(createEdits("old\n", "old\n", "b.txt"), [...renamed, ["replace", 1, 0, 1, 0, ""]]);
+  assert.deepEqual(createEdits("old\n", "new\n", "b.txt"), [...renamed, ["replace", 0, 0, 1, 0, "new\n"]]);
 
   const text = "one\n\u00fc\n";
   for (const [setting, eol] of [["auto", os.EOL], ["\n", "\n"], ["\r\n", "\r\n"]]) {
     mock.settings["files.eol"] = { default: setting };
-    assert.deepEqual(createEdits(undefined, text), [["create", text.replace(/\n/g, eol)]]);
+    assert.deepEqual(createEdits(undefined, text), [["create", text.replace(/\n/g, eol)], ["replace", 2, 0, 2, 0, ""]]);
   }
+});
+
+test("puts the text edits together behind those of files", () => {
+  const [a, b, c, d, e] = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"].map(toUri);
+  const changes = [
+    { uri: a, before: "old\n", after: "new\n" },
+    { uri: b, before: "old\n" },
+    { uri: c, after: "new\n" },
+    { uri: d, from: e, before: "old\n", after: "old\n" },
+  ];
+  const edit = paste.toWorkspaceEdit({ changes, present: [], ignored: [], errors: [] }) as unknown as mock.WorkspaceEdit;
+  assert.deepEqual(edit.edits.map(({ kind, file }) => `${kind} ${path.basename(file)}`), [
+    "delete b.txt",
+    "create c.txt",
+    "rename d.txt",
+    "create d.txt",
+    "replace a.txt",
+    "replace c.txt",
+    "replace d.txt",
+  ]);
 });
 
 test("replaces only the changed lines", () => {

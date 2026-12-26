@@ -112,6 +112,28 @@ Several changes are copied oldest first, so that they can be applied in this ord
 2. After a start from the Command Palette, choose the repository of a workspace folder or an initialized submodule. If there is only one, this step is skipped.
 3. Choose an entry of the table, then the commit, branch, tag or stash. To find a commit, type a part of its subject, short id, author or age.
 
+### Paste from LLM
+"Paste from LLM" applies the diffs and files in the answer of an LLM to your code. The answer can contain both formats that this extension copies, with other text around them:
+
+| Format | Effect |
+| --- | --- |
+| Diff in a `diff` block, as from "Copy Git Diff to LLM" | Changes, creates, deletes or renames files |
+| Path of a file with its whole content in a block below, as from "Copy to LLM" | Replaces or creates the file |
+
+[Example Output](#example-output) shows both.
+
+1. Copy the answer.
+2. Press `Ctrl+K Ctrl+V` (`Cmd+K Cmd+V` on macOS) or choose "Paste from LLM" in one of these menus:
+   - Context menu of an editor, or of a file or folder in the Explorer
+   - Source Control view: context menu of a repository, or its "..." menu in the section "Changes"
+   - Command Palette
+3. If several files match a path, choose one. A new file whose path has no folder goes into the folder that you right-clicked; otherwise, enter its path.
+4. Check the changes in the preview and choose "Apply". To skip the preview and this question, turn off the setting `copyToLLM.confirmPaste`.
+
+If one part does not fit, for example because the code has changed since you copied it, nothing is applied and a message names the file.
+
+To undo a paste, press `Ctrl+Z` (`Cmd+Z` on macOS) in a file that it changed, created or renamed. This takes back all its changes at once, including deleted files. Then save the files. If the paste only deleted files, restore them from the recycle bin or with Git.
+
 ### Keyboard shortcut
 
 To start "Copy to LLM" with a key, run **Preferences: Open Keyboard Shortcuts (JSON)** from the Command Palette and add a binding to `keybindings.json`:
@@ -141,6 +163,7 @@ You can customize the extension behavior via **Settings** -> **Extensions** -> *
 | **Extensions**         | `copyToLLM.extensions`       | `string[]` | Common source code, web, configuration, data and text files, listed in [package.json](package.json) | File extensions (`.ts`) or complete file names (`Dockerfile`) to include when copying directories. Case is ignored. `.env` files are left out unless you add `.env`, because they often hold passwords and keys. Your own list replaces the default completely. |
 | **Use Relative Paths** | `copyToLLM.useRelativePaths` | `boolean`  | `false`                                              | Always accompany the file name with the directory in which it is located within the project. |
 | **Show Preview**       | `copyToLLM.showPreview`      | `boolean`  | `true`                                                                                    | If `false`, skip opening a Markdown preview editor after copying.           |
+| **Confirm Paste**      | `copyToLLM.confirmPaste`     | `boolean`  | `true`                                                                                    | If `false`, "Paste from LLM" applies the changes without a preview and a question. |
 | **Ignore**             | `copyToLLM.ignore`           | `string[]` | `["**/node_modules", "**/.git"]`                     | Glob patterns for files and folders to leave out when copying folders. A pattern without a slash matches at any depth, as in `.gitignore`; a slash at the end has no effect. Your own list replaces the default completely. Example: `["**/node_modules", "**/.git", "*.md"]` also leaves out all Markdown files. |
 
 ### JSON Configuration Example
