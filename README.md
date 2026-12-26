@@ -20,7 +20,7 @@ Streamline your workflow with LLMs using this powerful VS Code extension!
 
 ## Overview
 
-"Copy to LLM" is a Visual Studio Code extension designed to simplify the process of collecting and formatting code (or diffs or selections) for use with Large Language Models (LLMs) like ChatGPT. With just a few clicks, you can assemble exactly what you need—full files, directory trees, code snippets, or Git diffs—into a format optimized for prompt input.
+"Copy to LLM" is a Visual Studio Code extension designed to simplify the process of collecting and formatting code (or diffs or selections) for use with Large Language Models (LLMs) like ChatGPT. With just a few clicks, you can assemble exactly what you need - full files, directory trees, code snippets, or Git diffs - into a format optimized for prompt input.
 
 ## Features
 
@@ -29,10 +29,10 @@ Streamline your workflow with LLMs using this powerful VS Code extension!
 - **Directory Traversal:** Recursively collect files from selected directories.
 - **Customizable File Types:** Configure which file extensions to include when processing directories.
 - **Formatted Output:** Generate well-structured content with file paths and appropriate code blocks.
-- **Clipboard Support:** Quickly copy single file contents to your clipboard.
+- **Clipboard Support:** Quickly copy files, folders, selections and Git diffs to your clipboard.
 - **New Document Creation:** Open compiled content in a new VS Code document for easy editing and review.
-- **Copy Selection:** Copy one or more highlighted code blocks—each annotated with `path:line-start–line-end` and fenced with the proper language ID.
-- **Copy Git Diff:** Grab `git diff` (or unstaged changes) for selected files even including submodules and format it as a single diff block.
+- **Copy Selection:** Copy one or more highlighted code blocks, each annotated as `file.ts:5-10` and fenced with the proper language ID.
+- **Copy Git Diff:** Grab the staged and unstaged changes of selected files together, even in submodules, and format them as a single diff block. Untracked files are included.
 
 ## Installation
 
@@ -64,20 +64,35 @@ Alternatively, you can install the extension from the [Visual Studio Code Market
 ### Copy Selected Text Blocks
 1. In any editor, highlight one or more ranges.  
 2. Open the Command Palette "Copy Selection to LLM".  
-3. Each block is annotated as `relative/path/file.ts:5–10`, fenced with ```ts```, etc.  
+3. Each block is annotated as `file.ts:5-10`, or `relative/path/file.ts:5-10` if `copyToLLM.useRelativePaths` is on, and fenced with its language ID, such as `typescript`.
 4. Preview opens (if enabled) and your clipboard contains the combined snippet.
 
 ### Copy Git Diff
 1. In the Source Control view, select changed files (or leave none to diff the entire workspace).  
-2. Right-click "Copy Diff to LLM" (or use the Command Palette).  
+2. Right-click "Copy Git Diff to LLM" (for the entire workspace, use the Command Palette).
 3. Diffs from submodules are automatically included and grouped.  
 4. Preview opens (if enabled) and your clipboard holds a single ````diff```` block.
 
+### Keyboard shortcut
+
+To start "Copy to LLM" with a key, run **Preferences: Open Keyboard Shortcuts (JSON)** from the Command Palette and add a binding to `keybindings.json`:
+
+```json
+[
+  {
+    "key": "shift+alt+l",
+    "command": "extension.copyToLLM"
+  }
+]
+```
+
+If the Explorer has the focus, the key copies the selected files and folders; otherwise, it copies the file in the active editor.
+
 ## Configuration
 
-You can customize the extension behavior via **Settings** → **Extensions** → **Copy to LLM**.
+You can customize the extension behavior via **Settings** -> **Extensions** -> **Copy to LLM**.
 
-> ⚠️ **Important:** When copying an entire folder, **only files that match the configured extensions will be included**.
+> WARN **Important:** When copying an entire folder, **only files that match the configured extensions will be included**.
 > Files with extensions not listed in your settings will be skipped and **won't appear in the generated document**.
 
 ### Available Settings
@@ -111,6 +126,11 @@ You can customize the extension behavior via **Settings** → **Extensions** →
 
 > **With default settings**:
 ````
+utils/math.ts:
+```
+export const add = (a: number, b: number): number => a + b;
+```
+
 Button.tsx:
 ```
 import React from 'react';
@@ -131,7 +151,9 @@ export const capitalizeString = (str: string): string => {
 ````
 This format makes it easy to understand the structure of your code when sharing it with an LLM.
 
-> **Copying selection**:
+By default, a file from a copied folder is labelled `<folder>/<path>:`, like `utils/math.ts:` above, and a single file only with its name.
+
+> **Copying selection**, with `copyToLLM.useRelativePaths` on:
 
 ````markdown
 src/extension.ts:531-534
@@ -188,5 +210,5 @@ If you encounter any issues or have suggestions for improvements, please [open a
 Special thanks to all the contributors and users who have helped improve this extension. Your feedback and support are greatly appreciated!
 
 <div align="center">
-  Made with ❤️ by developers, for developers
+  Made with by developers, for developers
 </div>
