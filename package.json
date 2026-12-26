@@ -80,6 +80,13 @@
           "when": "scmProvider == git"
         }
       ],
+      "editor/title": [
+        {
+          "command": "extension.copyDiffToLLM",
+          "group": "z_commands",
+          "when": "isInDiffEditor || activeEditor == multiDiffEditor"
+        }
+      ],
       "editor/context": [
         {
           "command": "extension.copyDiffToLLM",

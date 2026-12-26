@@ -4,6 +4,7 @@ import * as path from "path";
 import * as vscode from "vscode";
 import { Minimatch } from "minimatch";
 import { TextDecoder } from "util";
+import { diffEditor, EditorDiff, getDiffEditor } from "./diffEditor";
 import { fence } from "./fence";
 import {
   diffRepo, findGit, findRepo, formatDiffs, getRepoFolder, getSubmodules, Group, GROUPS, RepoCache, RepoDiff
@@ -76,6 +77,7 @@ export function activate(context: vscode.ExtensionContext) {
   const copyDiff = vscode.commands.registerCommand(
     "extension.copyDiffToLLM",
     async (...args: (DiffItem | DiffItem[] | undefined)[]) => {
+      const editor = getDiffEditor(args);
       // undefined: clicked file changed meanwhile, copy nothing
       const items = args.flat();
       const files = items.flatMap(item => getFiles(item));
@@ -84,7 +86,7 @@ export function activate(context: vscode.ExtensionContext) {
       const folders = isPalette
         ? (vscode.workspace.workspaceFolders ?? []).map(({ uri }) => uri.fsPath)
         : items.flatMap(item => item?.rootUri?.fsPath ?? []);
-      if (isPalette && folders.length === 0) {
+      if (!editor && isPalette && folders.length === 0) {
         vscode.window.showWarningMessage("No open workspace - nothing to diff.");
         return;
       }
@@ -93,6 +95,12 @@ export function activate(context: vscode.ExtensionContext) {
         await findGit();
       } catch (err: any) {
         vscode.window.showErrorMessage(err.message);
+        return;
+      }
+
+      const cache: RepoCache = new Map();
+      if (editor) {
+        await finishDiff(await diffEditor(editor, cache).catch((error: Error) => ({ diffs: [], error })), cache);
         return;
       }
 
@@ -115,7 +123,6 @@ export function activate(context: vscode.ExtensionContext) {
         repo.groups.set(group, paths);
         repos.set(root, repo);
       };
-      const cache: RepoCache = new Map();
       const repoFolders = new Map<string, string>();
 
       for (const { file, group } of files) {
@@ -162,27 +169,38 @@ export function activate(context: vscode.ExtensionContext) {
       }
 
       const reasons = [...errors.values()].join("; ");
-
-      if (diffs.length === 0) {
-        if (reasons) {
-          vscode.window.showErrorMessage(`Git diff failed: ${reasons}`);
-        } else {
-          vscode.window.showInformationMessage("No changes to diff.");
-        }
-        return;
-      }
-
-      const content = await formatDiffs(diffs, cache);
-      await vscode.env.clipboard.writeText(content);
-      if (reasons) {
-        vscode.window.showWarningMessage(`Git diff copied to clipboard, but Git failed in ${reasons}`);
-      } else {
-        vscode.window.showInformationMessage("Git diff copied to clipboard.");
-      }
-      await showPreview(content);
+      await finishDiff({ diffs, error: reasons ? new Error(reasons) : undefined }, cache);
     }
   );
   context.subscriptions.push(copyDiff);
+}
+
+/**
+ * End of a "Copy Git Diff to LLM" run: write the clipboard, show what is missing, open the preview.
+ * Without a diff, it only shows the reason.
+ */
+async function finishDiff({ diffs, error, warning }: EditorDiff, cache: RepoCache) {
+  if (diffs.length === 0) {
+    if (error) {
+      vscode.window.showErrorMessage(`Git diff failed: ${error.message}`);
+    } else if (warning) {
+      vscode.window.showWarningMessage(warning);
+    } else {
+      vscode.window.showInformationMessage("No changes to diff.");
+    }
+    return;
+  }
+
+  const content = await formatDiffs(diffs, cache);
+  await vscode.env.clipboard.writeText(content);
+  if (error) {
+    vscode.window.showWarningMessage(`Git diff copied to clipboard, but Git failed in ${error.message}`);
+  } else if (warning) {
+    vscode.window.showWarningMessage(warning);
+  } else {
+    vscode.window.showInformationMessage("Git diff copied to clipboard.");
+  }
+  await showPreview(content);
 }
 
 /**

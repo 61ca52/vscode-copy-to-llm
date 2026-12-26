@@ -4,6 +4,7 @@
  */
 import * as fs from "fs";
 import * as path from "path";
+import { fileURLToPath } from "url";
 import Module = require("module");
 import type * as vscode from "vscode";
 
@@ -56,15 +57,27 @@ export const extensions = {
 };
 
 export const Uri = {
-  file(file: string): vscode.Uri {
-    // VS Code: drive letter in lower case
-    const fsPath = file.replace(/^[A-Z]:/, drive => drive.toLowerCase());
-    return { scheme: "file", fsPath } as vscode.Uri;
-  },
+  file: (file: string): vscode.Uri => createUri("file", file),
+  parse: (value: string): vscode.Uri => createUri("file", fileURLToPath(value)),
 };
+
+export function createUri(scheme: string, file: string, query = ""): vscode.Uri {
+  // VS Code: drive letter in lower case
+  const fsPath = file.replace(/^[A-Z]:/, drive => drive.toLowerCase());
+  return { scheme, path: file.split(path.sep).join("/").replace(/^\/?/, "/"), query, fsPath } as vscode.Uri;
+}
+
+/**
+ * Functions that return the text of a URI, by scheme. Files need none.
+ */
+export const providers = new Map<string, (uri: vscode.Uri) => string>();
 
 export const window = {
   activeTextEditor: undefined as vscode.TextEditor | undefined,
+  tabGroups: {
+    activeTabGroup: {} as Partial<vscode.TabGroup>,
+    all: [] as Partial<vscode.TabGroup>[],
+  },
   showInformationMessage: showMessage,
   showWarningMessage: showMessage,
   showErrorMessage: showMessage,
@@ -99,7 +112,8 @@ export const workspace = {
       const uri = { scheme: "untitled", path: "Untitled-1", fsPath: "Untitled-1" } as vscode.Uri;
       return createDocument(uri, source.language, source.content);
     }
-    return createDocument(source, "plaintext", await fs.promises.readFile(source.fsPath, "utf8"));
+    const text = providers.get(source.scheme)?.(source) ?? await fs.promises.readFile(source.fsPath, "utf8");
+    return createDocument(source, "plaintext", text);
   },
 };
 

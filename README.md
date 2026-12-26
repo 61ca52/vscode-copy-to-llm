@@ -79,10 +79,17 @@ Alternatively, you can install the extension from the [Visual Studio Code Market
 | Repository, in the section "Repositories" or in the "..." menu | All staged, unstaged and untracked changes together, including those of initialized submodules |
 
 1. Select one or more items of the same kind. They can belong to different groups, submodules and workspace folders.
-2. Right-click one of them and choose "Copy Git Diff to LLM". In the Command Palette, the same command copies all changes of every workspace folder.
+2. Right-click one of them and choose "Copy Git Diff to LLM". In the Command Palette, the same command copies all changes of every workspace folder, unless a diff editor is active.
 3. Preview opens (if enabled) and your clipboard holds a single ````diff```` block.
 
 The changes of the first workspace folder come first. Above those of a submodule or another repository stands a line with its path, such as `# Submodule: libs/sub`. If a repository has staged and unstaged parts, the lines `# Staged changes` and `# Unstaged changes` separate them. Apply the staged part first.
+
+In a diff editor, the command copies the difference that the editor shows: a commit, two compared branches, a stash, a pull request or a version from the timeline.
+
+1. Open the changes. For a commit, click "Open Changes" next to it in the Source Control Graph.
+2. Choose "Copy Git Diff to LLM" in the "..." menu of the editor or in the Command Palette. To copy only one of several files, right-click its text and choose the command there.
+
+In editors of other extensions, new and deleted files can be missing. A message then says how many files were copied.
 
 ### Keyboard shortcut
 

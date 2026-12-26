@@ -2,6 +2,7 @@
  * Everything around Git: the binary, repositories and submodules, creating and formatting diffs
  */
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
 import { execFile } from "child_process";
@@ -249,12 +250,81 @@ async function diffGroup(root: string, group: Group, paths: string[]): Promise<{
       return { diff: await diffTracked(root, ["--cached"], paths) };
     case "untracked":
       return diffUntracked(root, paths);
-    default: {
-      const tracked = await diffTracked(root, group === "all" ? [await getHead(root)] : [], paths);
+    default:
       // Git extension lists untracked files here too by default
-      const { diff, error } = await diffUntracked(root, await getUntracked(root, paths));
-      return { diff: tracked + diff, error };
+      return diffWorkingTree(root, group === "all" ? [await getHead(root)] : [], paths);
+  }
+}
+
+/**
+ * Two versions of a repository to compare: revisions, or for the index what the Git extension writes in its URIs
+ */
+export interface Versions {
+  // "~": index. Undefined: before first commit
+  from?: string;
+  // Empty: index. Undefined: working tree
+  to?: string;
+}
+
+/**
+ * Diff of two versions; no paths means the whole repository. With an error, the diff is incomplete.
+ */
+export async function diffVersions(
+  root: string,
+  { from, to }: Versions,
+  paths: string[]
+): Promise<{ diff: string; error?: Error }> {
+  const start = from ?? await getEmptyTree(root);
+  if (to === undefined) {
+    return diffWorkingTree(root, start === "~" ? [] : [start], paths);
+  }
+  if (to === "") {
+    // HEAD is the default, naming it fails before first commit
+    return { diff: await diffTracked(root, start === "HEAD" ? ["--cached"] : ["--cached", start], paths) };
+  }
+  // Stash: untracked files in own commit, only "stash show" adds them
+  if (paths.length === 0 && (await git(["stash", "list", "--format=%H%n%gd"], root)).split("\n").includes(to)) {
+    return { diff: await git(["stash", "show", "-p", "--include-untracked", ...DIFF_ARGS, to], root) };
+  }
+  return { diff: await diffTracked(root, [start, to], paths) };
+}
+
+/**
+ * Diff of texts by their path in the repository. A path in only one of the maps is a new or deleted file.
+ */
+export async function diffTexts(original: Map<string, string>, modified: Map<string, string>): Promise<string> {
+  const folder = await fs.promises.mkdtemp(path.join(os.tmpdir(), "copy-to-llm-"));
+  try {
+    for (const [side, texts] of [["a", original], ["b", modified]] as const) {
+      // Also without texts: Git needs both folders
+      await fs.promises.mkdir(path.join(folder, side));
+      for (const [name, text] of texts) {
+        const file = path.join(folder, side, name);
+        await fs.promises.mkdir(path.dirname(file), { recursive: true });
+        await fs.promises.writeFile(file, text);
+      }
     }
+
+    const args = [
+      "-c", "core.autocrlf=false",
+      // Paths longer here than in repository: above 260 characters, Git on Windows fails
+      "-c", "core.longpaths=true",
+      "diff", ...DIFF_ARGS, "--no-index", "--no-prefix", "a", "b",
+    ];
+    const diff = await git(args, folder).catch((err: Error & { code?: number; stdout?: string }) => {
+      // 1: differences found, without output an unreadable file
+      if (err.code === 1 && err.stdout) {
+        return err.stdout;
+      }
+      throw err;
+    });
+    // Folder names serve as prefixes: wrong only for new, deleted and renamed files
+    return diff
+      .replace(/^diff --git [ab]\/(.+) [ab]\/(.+)$/gm, "diff --git a/$1 b/$2")
+      .replace(/^rename (from|to) [ab]\//gm, "rename $1 ");
+  } finally {
+    // Retry: virus scanner can lock new files
+    await fs.promises.rm(folder, { recursive: true, maxRetries: 3 });
   }
 }
 
@@ -264,11 +334,32 @@ async function diffGroup(root: string, group: Group, paths: string[]): Promise<{
 async function getHead(cwd: string): Promise<string> {
   // 1: no commit yet
   const head = await git(["rev-parse", "--verify", "--quiet", "HEAD"], cwd, [0, 1]);
-  return (head || await git(["hash-object", "-t", "tree", "/dev/null"], cwd)).trim();
+  return head.trim() || getEmptyTree(cwd);
 }
 
 /**
- * Changes of tracked files. The target is "--cached", a commit or, for unstaged changes, empty.
+ * Id of the tree without files, stands for the version before the first commit
+ */
+export async function getEmptyTree(cwd: string): Promise<string> {
+  return (await git(["hash-object", "-t", "tree", "/dev/null"], cwd)).trim();
+}
+
+/**
+ * Changes up to the working tree, untracked files as new files. The target is a commit or, for unstaged changes, empty.
+ * With an error, the diff is incomplete.
+ */
+async function diffWorkingTree(
+  root: string,
+  target: string[],
+  paths: string[]
+): Promise<{ diff: string; error?: Error }> {
+  const tracked = await diffTracked(root, target, paths);
+  const { diff, error } = await diffUntracked(root, await getUntracked(root, paths));
+  return { diff: tracked + diff, error };
+}
+
+/**
+ * Changes of tracked files. The target is "--cached", one or two commits or, for unstaged changes, empty.
  */
 async function diffTracked(cwd: string, target: string[], paths: string[]): Promise<string> {
   const oldPaths = paths.length > 0 ? await getOldPaths(cwd, target) : new Map<string, string>();
@@ -363,6 +454,7 @@ function splitPaths(groups: string[][]): string[][] {
 }
 
 export interface RepoDiff {
+  // Empty: files in no repository
   root: string;
   submodule: boolean;
   diff: string;
@@ -379,8 +471,10 @@ export async function formatDiffs(parts: RepoDiff[], cache?: RepoCache): Promise
     ? await findRepo(folder, folder, cache).then(repo => repo.root, () => undefined)
     : undefined;
 
-  const main = parts.filter(({ root }) => root === mainRoot).map(({ diff }) => diff);
-  const others = parts.filter(({ root }) => root !== mainRoot).map(({ root, submodule, diff }) => {
+  // Files in no repository: nothing to name
+  const hasHeader = ({ root }: RepoDiff) => root !== "" && root !== mainRoot;
+  const main = parts.filter(part => !hasHeader(part)).map(({ diff }) => diff);
+  const others = parts.filter(hasHeader).map(({ root, submodule, diff }) => {
     const kind = submodule ? "Submodule" : "Repository";
     return `# ${kind}: ${getRepoLabel(root, mainRoot)}\n${diff}`;
   });

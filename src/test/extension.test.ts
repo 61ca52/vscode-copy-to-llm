@@ -4,9 +4,10 @@
 import { strict as assert } from "assert";
 import { execFileSync } from "child_process";
 import * as fs from "fs";
-import { after, test } from "node:test";
+import { after, beforeEach, test } from "node:test";
 import * as os from "os";
 import * as path from "path";
+import { pathToFileURL } from "url";
 import type * as vscode from "vscode";
 // Before extension: replaces its "vscode" module
 import * as mock from "./mock";
@@ -29,6 +30,16 @@ process.env.GIT_CONFIG_GLOBAL = write("gitconfig", [
 ].join("\n"));
 
 activate({ subscriptions: [] } as unknown as vscode.ExtensionContext);
+
+const EMPTY_TREE = git(temp, "hash-object", "-t", "tree", "/dev/null").trim();
+mock.providers.set("git", uri => {
+  const { path: file, ref } = JSON.parse(uri.query);
+  const version = ref === "~" ? "" : ref;
+  return ref === EMPTY_TREE ? "" : git(path.dirname(file), "show", `${version}:./${path.basename(file)}`);
+});
+mock.providers.set("review", uri => JSON.parse(uri.query).text);
+
+beforeEach(() => openEditors(undefined));
 
 function git(cwd: string, ...args: string[]): string {
   // stdio: stderr in error message, not on screen
@@ -57,6 +68,15 @@ function createRepo(name: string): string {
   return folder;
 }
 
+/**
+ * Commit all changes and return the id of the commit
+ */
+function commit(repo: string): string {
+  git(repo, "add", ".");
+  git(repo, "commit", "--message", "next");
+  return git(repo, "rev-parse", "HEAD").trim();
+}
+
 function openFolders(...folders: string[]) {
   mock.workspace.workspaceFolders = folders.map((folder, index) =>
     ({ uri: mock.Uri.file(folder), name: path.basename(folder), index })
@@ -75,6 +95,22 @@ function createItem(file: string, resourceGroupType?: number) {
  */
 function createGroup(id: string, ...files: string[]) {
   return { id, resourceStates: files.map(file => createItem(file)) };
+}
+
+/**
+ * One side of a diff editor. The Git extension writes "~" for the index, or "" if the other side is HEAD.
+ */
+function createSide(file: string, ref: string) {
+  return mock.createUri("git", file, JSON.stringify({ path: file, ref }));
+}
+
+/**
+ * Show one tab per editor group, the first one is active. An editor with several files has "textDiffs", which leaves
+ * out new and deleted files.
+ */
+function openEditors(...inputs: unknown[]) {
+  const groups = inputs.map(input => ({ activeTab: { label: "Commit (5 files)", input } as vscode.Tab }));
+  mock.window.tabGroups = { activeTabGroup: groups[0], all: groups };
 }
 
 /**
@@ -130,6 +166,13 @@ function createNewDiff(file: string): string[] {
 }
 
 const changedDiff = createDiff("a.txt", "old", "new");
+
+/**
+ * Copied lines for an output of Git
+ */
+function createBlock(diff: string): string[] {
+  return ["```diff", ...diff.split("\n").filter(line => !line.startsWith("index ")).slice(0, -1), "```"];
+}
 
 test("copies a folder", async () => {
   const folder = path.dirname(write("folder/a.ts", "const a = 1;\n"));
@@ -314,6 +357,11 @@ test("copies the diff of a changed file in a submodule", async () => {
   assert.deepEqual(await copyDiff(createItem(file)), expected);
   // Whole workspace
   assert.deepEqual(await copyDiff(), expected);
+
+  // Diff editor
+  const id = commit(path.dirname(file));
+  openEditors({ textDiffs: [{ original: createSide(file, `${id}^`), modified: createSide(file, id) }] });
+  assert.deepEqual(await copyDiff(), expected);
 });
 
 test("copies changes of several repositories in one block", async () => {
@@ -346,4 +394,223 @@ test("copies changes of several repositories in one block", async () => {
   const folders = [path.dirname(files[0]), repo, second];
   assert.deepEqual(await copyDiff(...folders.map(folder => ({ rootUri: mock.Uri.file(folder) }))), expected);
   assert.deepEqual(await copyDiff(), expected);
+});
+
+test("copies a commit from a diff editor", async () => {
+  const repo = createRepo("commit");
+  openFolders(repo);
+  const [changed, deleted, oldName, newName, added] =
+    ["a", "b", "c", "d", "e"].map(name => path.join(repo, `${name}.txt`));
+  write("commit/c.txt", "renamed\n");
+  const first = git(repo, "rev-parse", "HEAD").trim();
+  const parent = commit(repo);
+  write("commit/a.txt", "new\n");
+  fs.unlinkSync(deleted);
+  fs.renameSync(oldName, newName);
+  const mixed = commit(repo);
+  write("commit/e.txt", "new\n");
+  const last = commit(repo);
+  // Not in any commit
+  write("commit/a.txt", "newer\n");
+  write("commit/f.txt", "new\n");
+  const show = (id: string, ...files: string[]) => createBlock(git(repo, "show", "--format=", id, "--", ...files));
+
+  const createItemUri = (historyItemId: string, historyItemParentId?: string) =>
+    mock.createUri("scm-history-item", repo, JSON.stringify({ historyItemId, historyItemParentId }));
+  // Git extension: native path, no slash in front
+  const createRangeUri = (from: string, to: string) => ({ scheme: "git-ref-compare", path: `${repo}/${from}..${to}` });
+  const createPairs = (from: string, to: string) => ({
+    textDiffs: [
+      { original: createSide(changed, from), modified: createSide(changed, to) },
+      { original: createSide(oldName, from), modified: createSide(newName, to) },
+    ],
+  });
+
+  // Key or Command Palette, then the "..." menu
+  openEditors(createPairs(parent, mixed));
+  assert.deepEqual(await copyDiff(), show(mixed));
+  // Opened by another extension: no versions in the URI
+  const plainUri = mock.createUri("multi-diff-editor", "1");
+  for (const uri of [createItemUri(mixed, parent), createRangeUri(parent, mixed), plainUri]) {
+    assert.deepEqual(await copyDiff(uri, { groupId: 0 }), show(mixed));
+  }
+
+  // One file: changed, deleted, renamed (both sides)
+  const names = [oldName, newName];
+  assert.deepEqual(await copyDiff(createSide(changed, mixed)), show(mixed, changed));
+  assert.deepEqual(await copyDiff(createSide(deleted, parent)), show(mixed, deleted));
+  assert.deepEqual(await copyDiff(createSide(oldName, parent)), show(mixed, ...names));
+  assert.deepEqual(await copyDiff(createSide(newName, mixed)), show(mixed, ...names));
+  // Source Control view while the editor is active
+  const item = createItem(changed, 2);
+  assert.deepEqual(await copyDiff(item), ["```diff", ...createDiff("a.txt", "new", "newer"), "```"]);
+
+  // Two branches: neither is the parent of the other
+  openEditors(createPairs(last, first));
+  assert.deepEqual(await copyDiff(), createBlock(git(repo, "diff", last, first)));
+  // New file: not in textDiffs
+  openEditors(createPairs(parent, last));
+  assert.deepEqual(await copyDiff(createSide(added, last)), show(last));
+
+  // Only new files: no pairs
+  openEditors({ textDiffs: [] });
+  assert.deepEqual(await copyDiff(createItemUri(last, mixed), { groupId: 0 }), show(last));
+  assert.deepEqual(await copyDiff(createItemUri(first), { groupId: 0 }), show(first));
+  assert.deepEqual(await copyDiff(createRangeUri(EMPTY_TREE, first), { groupId: 0 }), show(first));
+  // VS Code 1.91
+  const commitUri = mock.createUri("git-commit", repo, JSON.stringify({ path: repo, ref: last }));
+  assert.deepEqual(await copyDiff(commitUri, { groupId: 0 }), show(last));
+
+  // "..." menu of an inactive group
+  openEditors({ original: createSide(changed, first), modified: createSide(changed, last) }, createPairs(parent, mixed));
+  assert.deepEqual(await copyDiff(createItemUri(mixed, parent), { groupId: 1 }), show(mixed));
+});
+
+test("copies a stash from a diff editor", async () => {
+  const repo = createRepo("stash");
+  openFolders(repo);
+  const changed = write("stash/a.txt", "new\n");
+  const added = write("stash/c.txt", "new\n");
+  git(repo, "stash", "--include-untracked");
+  const [stash, untracked] = git(repo, "rev-parse", "stash@{0}", "stash@{0}^3").split("\n");
+  const expected = ["```diff", ...changedDiff, ...createNewDiff("c.txt"), "```"];
+
+  openEditors({ textDiffs: [{ original: createSide(changed, `${stash}^`), modified: createSide(changed, stash) }] });
+  assert.deepEqual(await copyDiff(), expected);
+  // Untracked files: in a commit of their own
+  assert.deepEqual(await copyDiff(createSide(added, untracked)), ["```diff", ...createNewDiff("c.txt"), "```"]);
+
+  // No pairs, as for a stash with only new files
+  openEditors({ textDiffs: [] });
+  const uri = mock.createUri("git-stash", repo, JSON.stringify({ path: repo, ref: stash }));
+  assert.deepEqual(await copyDiff(uri, { groupId: 0 }), expected);
+});
+
+test("copies a group from a diff editor", async () => {
+  const repo = createRepo("groups");
+  openFolders(repo);
+  const file = write("groups/a.txt", "staged\n");
+  git(repo, "add", ".");
+  write("groups/a.txt", "unstaged\n");
+  write("groups/c.txt", "new\n");
+  const staged = ["```diff", ...createDiff("a.txt", "old", "staged"), "```"];
+  const unstaged = ["```diff", ...createDiff("a.txt", "staged", "unstaged"), ...createNewDiff("c.txt"), "```"];
+
+  openEditors({ textDiffs: [{ original: createSide(file, "HEAD"), modified: createSide(file, "") }] });
+  assert.deepEqual(await copyDiff(), staged);
+  openEditors({ textDiffs: [{ original: createSide(file, "~"), modified: mock.Uri.file(file) }] });
+  assert.deepEqual(await copyDiff(), unstaged);
+  // Any other version
+  openEditors({ textDiffs: [{ original: createSide(file, "HEAD"), modified: mock.Uri.file(file) }] });
+  const together = [...createDiff("a.txt", "old", "unstaged"), ...createNewDiff("c.txt")];
+  assert.deepEqual(await copyDiff(), ["```diff", ...together, "```"]);
+
+  // No pairs, as for a group with only new or deleted files
+  openEditors({ textDiffs: [] });
+  for (const [groupId, expected] of [["index", staged], ["workingTree", unstaged]] as const) {
+    const query = JSON.stringify({ repositoryUri: pathToFileURL(repo).href, groupId });
+    assert.deepEqual(await copyDiff(mock.createUri("scm-multi-diff-source", "", query), { groupId: 0 }), expected);
+  }
+});
+
+test("copies the texts in a diff editor with one file", async () => {
+  const repo = createRepo("single");
+  openFolders(repo);
+  // core.autocrlf=true: CRLF only in the working tree
+  const file = write("single/a.txt", "old\r\nnew\r\n");
+  const [original, modified] = [createSide(file, "HEAD"), mock.Uri.file(file)];
+  openEditors({ original, modified });
+
+  const expected = [
+    "```diff",
+    "diff --git a/a.txt b/a.txt",
+    "--- a/a.txt",
+    "+++ b/a.txt",
+    "@@ -1 +1,2 @@",
+    " old",
+    "+new",
+    "```",
+  ];
+  // Key or Command Palette, context menu on either side, "..." menu
+  for (const args of [[], [original], [modified], [modified, { groupId: 0 }]]) {
+    assert.deepEqual(await copyDiff(...args), expected);
+  }
+
+  // Inactive group
+  openEditors({ textDiffs: [] }, { original, modified });
+  assert.deepEqual(await copyDiff(modified, { groupId: 1 }), expected);
+
+  // First version in the timeline
+  openEditors({ original: createSide(file, EMPTY_TREE), modified: original });
+  assert.deepEqual(await copyDiff(), createBlock(git(repo, "show", "--format=", "HEAD", "--", "a.txt")));
+
+  // No repository
+  const other = mock.Uri.file(write("no-repository/a.txt", "new\n"));
+  openEditors({ original: mock.Uri.file(write("no-repository/old/a.txt", "old\n")), modified: other });
+  assert.deepEqual(await copyDiff(), ["```diff", ...changedDiff, "```"]);
+});
+
+test("copies the texts in a diff editor of another extension", async () => {
+  const repo = createRepo("review");
+  createRepo("library-review");
+  openFolders(repo);
+  // GitHub Pull Requests: empty text for a missing side, ".git" after the file name
+  const createReview = (name: string, side: string, text: string) =>
+    mock.createUri("review", path.join(repo, `${name}.git`), JSON.stringify({ side, text }));
+  const createPair = (oldName: string, oldText: string, newName: string, newText: string) =>
+    ({ original: createReview(oldName, "base", oldText), modified: createReview(newName, "head", newText) });
+  const added = createPair("docs/c.txt", "", "docs/c.txt", "new\n");
+  const pairs = [
+    createPair("a.txt", "old\n", "a.txt", "new\n"),
+    createPair("b.txt", "old\n", "b.txt", ""),
+    added,
+    createPair("d.txt", "same\n", "e.txt", "same\n"),
+    createPair("../library-review/a.txt", "old\n", "../library-review/a.txt", "new\n"),
+  ];
+  openEditors({ textDiffs: pairs });
+
+  const lines = [
+    ...changedDiff,
+    "diff --git a/b.txt b/b.txt",
+    "deleted file mode 100644",
+    "--- a/b.txt",
+    "+++ /dev/null",
+    "@@ -1 +0,0 @@",
+    "-old",
+    ...createNewDiff("docs/c.txt"),
+    "diff --git a/d.txt b/e.txt",
+    "similarity index 100%",
+    "rename from d.txt",
+    "rename to e.txt",
+    "",
+    "",
+    "# Repository: library-review",
+    ...changedDiff,
+  ];
+  assert.deepEqual(await copyDiff(), ["```diff", ...lines, "```"]);
+  assert.deepEqual(await copyDiff(added.modified), ["```diff", ...createNewDiff("docs/c.txt"), "```"]);
+
+  // Title: 5 files
+  openEditors({ textDiffs: pairs.slice(0, 1) });
+  const reason = "VS Code does not tell extensions about new and deleted files in this editor.";
+  await copy("extension.copyDiffToLLM", [], `Copied 1 of 5 files. ${reason}`);
+  // Not readable
+  const gone = mock.Uri.file(path.join(repo, "f.png"));
+  openEditors({ textDiffs: [...pairs.slice(0, 4), { original: gone, modified: gone }] });
+  await copy("extension.copyDiffToLLM", [], "Copied 4 of 5 files. VS Code cannot open f.png as text.");
+});
+
+test("copies nothing when the versions in a diff editor are unknown", async () => {
+  openEditors({ textDiffs: [] });
+  await mock.env.clipboard.writeText("before");
+  // Name in VS Code 1.91, can mean another stash by now
+  const stashUri = mock.createUri("git-stash", temp, JSON.stringify({ path: temp, ref: "stash@{0}" }));
+  for (const args of [[], [stashUri, { groupId: 0 }]]) {
+    mock.messages.length = 0;
+    await mock.commands.executeCommand("extension.copyDiffToLLM", ...args);
+    assert.deepEqual(mock.messages, [
+      'VS Code does not say which versions this editor shows. Start the command from the "..." menu of the editor.',
+    ]);
+  }
+  assert.equal(await mock.env.clipboard.readText(), "before");
 });
