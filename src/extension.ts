@@ -266,12 +266,13 @@ export function activate(context: vscode.ExtensionContext) {
       // If no parameters provided (hotkey usage), get explorer selection
       if (!uri && (!selectedUris || selectedUris.length === 0)) {
         selectedUris = await getExplorerSelection();
-        if (!selectedUris || selectedUris.length === 0) {
-          const active = vscode.window.activeTextEditor;
-          if (active) {
-            await copyFileToClipboard(active.document.fileName);
-            return;
-          }
+        const active = vscode.window.activeTextEditor?.document;
+        // Also true without selection
+        if (active && selectedUris.every(selected => isDocumentOf(active, selected))) {
+          await copySelectedToLLM([], active);
+          return;
+        }
+        if (selectedUris.length === 0) {
           vscode.window.showWarningMessage(
             "Please select files in the Explorer first"
           );
@@ -282,19 +283,7 @@ export function activate(context: vscode.ExtensionContext) {
       if (selectedUris && selectedUris.length > 0) {
         await copySelectedToLLM(selectedUris);
       } else if (uri) {
-        try {
-          const stats = uri.scheme === "file" ? fs.statSync(uri.fsPath) : undefined;
-          if (stats?.isDirectory()) {
-            await copyFolderToLLM([uri]);
-          } else if (stats?.isFile()) {
-            await copyFileToClipboard(uri.fsPath);
-          } else {
-            // Not on disk or not a regular file
-            await finishCopy("", { copied: 0, skipped: 1 });
-          }
-        } catch (err: any) {
-          vscode.window.showErrorMessage(`Cannot access path: ${err.message}`);
-        }
+        await copySelectedToLLM([uri]);
       }
     }
   );
@@ -488,35 +477,44 @@ async function getSubmodules(root: string): Promise<{ submodules: string[]; erro
   return { submodules, error };
 }
 
-async function getExplorerSelection(): Promise<vscode.Uri[] | undefined> {
+/**
+ * Files and folders selected in the Explorer, or without a selection the file of the active editor.
+ * VS Code has no API for this, only the command copyFilePath, which writes the paths to the clipboard.
+ */
+async function getExplorerSelection(): Promise<vscode.Uri[]> {
+  let copiedPaths = "";
   try {
     // Store current clipboard content to restore later
     const originalClipboard = await vscode.env.clipboard.readText();
-
-    // Execute copy file path command to get selected files
-    await vscode.commands.executeCommand("copyFilePath");
-    const clipboardContent = await vscode.env.clipboard.readText();
-
-    // Restore original clipboard content
-    await vscode.env.clipboard.writeText(originalClipboard);
-
-    if (clipboardContent && clipboardContent !== originalClipboard) {
-      // Parse the clipboard content to get file paths
-      const paths = clipboardContent
-        .split("\n")
-        .map((pathStr: string) => pathStr.trim())
-        .filter((pathStr: string) => pathStr.length > 0);
-
-      return paths.map((pathStr: string) => vscode.Uri.file(pathStr));
+    try {
+      // Marker, not a path: stays without selection
+      await vscode.env.clipboard.writeText("copy-to-llm:none");
+      await vscode.commands.executeCommand("copyFilePath");
+      copiedPaths = await vscode.env.clipboard.readText();
+    } finally {
+      await vscode.env.clipboard.writeText(originalClipboard);
     }
-
-    return undefined;
   } catch (error) {
     vscode.window.showErrorMessage(
       `Error getting explorer selection: ${error}`
     );
-    return undefined;
   }
+
+  return copiedPaths
+    .split(/\r?\n/)
+    // Drops marker and names such as "Untitled-1"
+    .filter(file => path.isAbsolute(file) && fs.existsSync(file))
+    .map(file => vscode.Uri.file(file));
+}
+
+/**
+ * Check whether a document holds the text of a file. User settings have the scheme "vscode-userdata".
+ * An old version from Git or a notebook cell has the path of the file, but other text.
+ */
+function isDocumentOf(document: vscode.TextDocument, file: vscode.Uri): boolean {
+  return ["file", "vscode-userdata"].includes(document.uri.scheme)
+    // Not ===: on Windows, case can differ
+    && !path.relative(document.uri.fsPath, file.fsPath);
 }
 
 /**
@@ -527,26 +525,38 @@ interface CopyCounts {
   skipped: number;
 }
 
-async function copySelectedToLLM(uris: vscode.Uri[]) {
+/**
+ * Copy files and folders, or the text of an open document
+ */
+async function copySelectedToLLM(uris: vscode.Uri[], document?: vscode.TextDocument) {
   const directories: vscode.Uri[] = [];
   const files: vscode.Uri[] = [];
   const counts: CopyCounts = { copied: 0, skipped: 0 };
 
   for (const uri of uris) {
     try {
-      const stats = fs.statSync(uri.fsPath);
-      if (stats.isDirectory()) {
+      const stats = uri.scheme === "file" ? fs.statSync(uri.fsPath) : undefined;
+      if (stats?.isDirectory()) {
         directories.push(uri);
-      } else if (stats.isFile()) {
+      } else if (stats?.isFile()) {
         files.push(uri);
+      } else {
+        // Not on disk or not a regular file
+        counts.skipped++;
       }
     } catch {
-      // Deleted, inaccessible or not on disk
+      // Deleted or inaccessible
       counts.skipped++;
     }
   }
 
   let content = "";
+
+  if (document) {
+    const label = getDisplayPath(document.fileName);
+    content += `${label}:\n${fence(document.getText())}\n\n`;
+    counts.copied++;
+  }
 
   // Process directories
   for (const dir of directories) {
@@ -571,33 +581,6 @@ async function copySelectedToLLM(uris: vscode.Uri[]) {
   }
 
   await finishCopy(content, counts);
-}
-
-async function copyFolderToLLM(uris: vscode.Uri[]) {
-  const counts: CopyCounts = { copied: 0, skipped: 0 };
-  let content = "";
-  for (const uri of uris) {
-    const files = await getFilesByExtensions(uri.fsPath, counts);
-    content += await generateContent(uri.fsPath, files, counts);
-  }
-
-  await finishCopy(content, counts);
-}
-
-async function copyFileToClipboard(filePath: string) {
-  let fileContent: string | undefined;
-  try {
-    fileContent = await readText(vscode.Uri.file(filePath));
-  } catch (err: any) {
-    vscode.window.showErrorMessage(`Cannot read file: ${err.message}`);
-    return;
-  }
-  if (fileContent === undefined) {
-    vscode.window.showErrorMessage("Cannot read file: VS Code cannot open it as text");
-    return;
-  }
-  const label = getDisplayPath(filePath);
-  await finishCopy(`${label}:\n${fence(fileContent)}`, { copied: 1, skipped: 0 });
 }
 
 /**
