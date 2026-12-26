@@ -1,0 +1,10 @@
+.vscode/**
+.gitignore
+.eslintrc.json
+src/**
+out/test/**
+out/audit/**
+tsconfig.json
+presentation.gif
+**/*.map
+**/*.d.ts
