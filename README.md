@@ -173,6 +173,8 @@ Contributions are welcome! If you'd like to contribute to this project, please f
 
 Please ensure your code adheres to the existing style and includes appropriate tests.
 
+`npm test` compiles the code, runs the linter and then the tests. It needs Node.js 22 or newer.
+
 ## License
 
 This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.

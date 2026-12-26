@@ -1,0 +1,115 @@
+/**
+ * Replacement for the "vscode" module, so that the extension runs in plain Node.
+ * It offers only what the extension uses. Import it before the extension.
+ */
+import * as fs from "fs";
+import * as path from "path";
+import Module = require("module");
+import type * as vscode from "vscode";
+
+const loader = Module as unknown as { _load: (request: string, ...rest: unknown[]) => unknown };
+const load = loader._load;
+loader._load = (request, ...rest) => request === "vscode" ? exports : load(request, ...rest);
+
+type Handler = (...args: unknown[]) => unknown;
+
+const handlers = new Map<string, Handler>();
+let clipboard = "";
+const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "../../package.json"), "utf8"));
+const settings = manifest.contributes.configuration.properties;
+
+/**
+ * Every message shown, whether information, warning or error
+ */
+export const messages: string[] = [];
+
+async function showMessage(message: string): Promise<void> {
+  messages.push(message);
+}
+
+export const commands = {
+  registerCommand(name: string, handler: Handler): vscode.Disposable {
+    handlers.set(name, handler);
+    return { dispose: () => handlers.delete(name) };
+  },
+  async executeCommand(name: string, ...args: unknown[]): Promise<unknown> {
+    const handler = handlers.get(name);
+    if (!handler) {
+      throw new Error(`command '${name}' not found`);
+    }
+    return handler(...args);
+  },
+};
+
+export const env = {
+  clipboard: {
+    readText: async (): Promise<string> => clipboard,
+    writeText: async (text: string): Promise<void> => {
+      clipboard = text;
+    },
+  },
+};
+
+export const extensions = {
+  // No Git extension: Git from PATH
+  getExtension: (): undefined => undefined,
+};
+
+export const Uri = {
+  file(file: string): vscode.Uri {
+    // VS Code: drive letter in lower case
+    const fsPath = file.replace(/^[A-Z]:/, drive => drive.toLowerCase());
+    return { scheme: "file", fsPath } as vscode.Uri;
+  },
+};
+
+export const window = {
+  activeTextEditor: undefined as vscode.TextEditor | undefined,
+  showInformationMessage: showMessage,
+  showWarningMessage: showMessage,
+  showErrorMessage: showMessage,
+  async showTextDocument(document: vscode.TextDocument): Promise<void> {
+    window.activeTextEditor = { document } as vscode.TextEditor;
+  },
+};
+
+export const workspace = {
+  workspaceFolders: [] as vscode.WorkspaceFolder[],
+  textDocuments: [] as vscode.TextDocument[],
+  getConfiguration: (section: string): Pick<vscode.WorkspaceConfiguration, "get"> => ({
+    get: (name: string, fallback?: unknown) => settings[`${section}.${name}`]?.default ?? fallback,
+  }),
+  getWorkspaceFolder(uri: vscode.Uri): vscode.WorkspaceFolder | undefined {
+    return workspace.workspaceFolders
+      .filter(folder => (uri.fsPath + path.sep).startsWith(folder.uri.fsPath + path.sep))
+      // Nested folders: innermost
+      .sort((a, b) => b.uri.fsPath.length - a.uri.fsPath.length)[0];
+  },
+  asRelativePath(file: string | vscode.Uri): string {
+    const uri = typeof file === "string" ? Uri.file(file) : file;
+    const folder = workspace.getWorkspaceFolder(uri);
+    if (!folder) {
+      return uri.fsPath;
+    }
+    const relative = path.relative(folder.uri.fsPath, uri.fsPath).split(path.sep).join("/");
+    return workspace.workspaceFolders.length > 1 ? `${folder.name}/${relative}` : relative;
+  },
+  async openTextDocument(source: vscode.Uri | { content: string; language: string }): Promise<vscode.TextDocument> {
+    if ("content" in source) {
+      const uri = { scheme: "untitled", path: "Untitled-1", fsPath: "Untitled-1" } as vscode.Uri;
+      return createDocument(uri, source.language, source.content);
+    }
+    return createDocument(source, "plaintext", await fs.promises.readFile(source.fsPath, "utf8"));
+  },
+};
+
+export function createDocument(uri: vscode.Uri, languageId: string, text: string): vscode.TextDocument {
+  const lines = text.split(/(?<=\n)/);
+  const offset = ({ line, character }: vscode.Position) => lines.slice(0, line).join("").length + character;
+  return {
+    uri,
+    languageId,
+    isDirty: false,
+    getText: (range?: vscode.Range) => range ? text.slice(offset(range.start), offset(range.end)) : text,
+  } as vscode.TextDocument;
+}

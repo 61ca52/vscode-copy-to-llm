@@ -260,7 +260,7 @@ function getRepoLabel(root: string, mainRoot?: string): string {
 }
 
 export function activate(context: vscode.ExtensionContext) {
-  let disposable = vscode.commands.registerCommand(
+  const disposable = vscode.commands.registerCommand(
     "extension.copyToLLM",
     async (uri?: vscode.Uri, selectedUris?: vscode.Uri[]) => {
       // If no parameters provided (hotkey usage), get explorer selection
@@ -350,7 +350,7 @@ export function activate(context: vscode.ExtensionContext) {
         return;
       }
 
-      let allDiffs: string[] = [];
+      const allDiffs: string[] = [];
       // Repository folder -> first error message
       const errors = new Map<string, string>();
       const addError = (repo: string, err: Error) => {
@@ -793,5 +793,3 @@ async function showPreview(content: string) {
   });
   await vscode.window.showTextDocument(document);
 }
-
-export function deactivate() { }
