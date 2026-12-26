@@ -220,6 +220,36 @@ export async function getSubmodules(root: string): Promise<{ submodules: string[
 }
 
 /**
+ * Repositories of folders and their submodules, each only once, by root: true for a submodule.
+ * onError gets the folder in which Git failed. For a root in the result, only some of its submodules are missing.
+ */
+export async function findRepos(
+  folders: string[],
+  cache: RepoCache,
+  onError: (folder: string, err: Error) => void
+): Promise<Map<string, boolean>> {
+  const repos = new Map<string, boolean>();
+  for (const folder of folders) {
+    try {
+      const { root, submodule } = await findRepo(folder, folder, cache);
+      // Two folders in one repository, submodule selected with its parent
+      if (repos.has(root)) {
+        continue;
+      }
+      repos.set(root, submodule);
+      const { submodules, error } = await getSubmodules(root);
+      submodules.forEach(submoduleRoot => repos.set(submoduleRoot, true));
+      if (error) {
+        onError(root, error);
+      }
+    } catch (err: any) {
+      onError(folder, err);
+    }
+  }
+  return repos;
+}
+
+/**
  * Find the repository that contains a commit
  */
 export async function findRepoOfCommit(id: string, cache: RepoCache): Promise<Repo> {
@@ -326,9 +356,23 @@ export async function diffVersions(
   }
   // Stash: untracked files in own commit, only "stash show" adds them
   if (paths.length === 0 && (await git(["stash", "list", "--format=%H%n%gd"], root)).split("\n").includes(to)) {
-    return { diff: await git(["stash", "show", "-p", "--include-untracked", ...DIFF_ARGS, to], root) };
+    return { diff: await diffStash(root, to) };
   }
   return { diff: await diffTracked(root, [start, to], paths) };
+}
+
+/**
+ * Diff of a stash with its untracked files, needs Git 2.32
+ */
+export async function diffStash(root: string, stash: string): Promise<string> {
+  return git(["stash", "show", "-p", "--include-untracked", ...DIFF_ARGS, stash], root);
+}
+
+/**
+ * Diff of all commits of a branch since it separated from another one
+ */
+export async function diffBranch(root: string, other: string, branch: string): Promise<string> {
+  return diffTracked(root, [`${other}...${branch}`], []);
 }
 
 /**
@@ -336,6 +380,41 @@ export async function diffVersions(
  */
 export async function diffCommit(root: string, id: string, paths: string[]): Promise<string> {
   return git(["show", "--format=", "-m", "--first-parent", ...DIFF_ARGS, id, "--", ...paths], root);
+}
+
+/**
+ * Latest 200 commits of the current branch, each with id, subject, author and age
+ */
+export async function getCommits(root: string): Promise<string[][]> {
+  // 1: no commit yet, "git log" fails
+  const head = await git(["rev-parse", "--verify", "--quiet", "HEAD"], root, [0, 1]);
+  return head ? getRows(root, ["log", "-n", "200", "--format=%H%x00%s%x00%an%x00%ar"]) : [];
+}
+
+/**
+ * Names of all branches and tags, latest commit first
+ */
+export async function getRefs(root: string): Promise<string[]> {
+  const rows = await getRows(root, [
+    "for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads", "refs/remotes", "refs/tags",
+  ]);
+  // Tag "--output=x" from remote: "git diff" writes that file
+  return rows.flat().filter(name => !name.startsWith("-"));
+}
+
+/**
+ * Stashes, each with name and description
+ */
+export async function getStashes(root: string): Promise<string[][]> {
+  return getRows(root, ["stash", "list", "--format=%gd%x00%gs"]);
+}
+
+/**
+ * Output of a list command: one row per line, fields separated by NUL
+ */
+async function getRows(root: string, args: string[]): Promise<string[][]> {
+  // slice: empty text after last line break
+  return (await git(args, root)).split("\n").slice(0, -1).map(line => line.split("\0"));
 }
 
 /**
@@ -536,11 +615,8 @@ export interface RepoDiff {
  * and has no header, because a diff below a header belongs to that repository.
  */
 export async function formatDiffs(parts: RepoDiff[], cache?: RepoCache): Promise<string> {
-  const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-  // No repository: header for every diff
-  const mainRoot = folder !== undefined
-    ? await findRepo(folder, folder, cache).then(repo => repo.root, () => undefined)
-    : undefined;
+  // Undefined: header for every diff
+  const mainRoot = await getMainRoot(cache);
 
   // Files in no repository: nothing to name
   const hasHeader = ({ root }: RepoDiff) => root !== "" && root !== mainRoot;
@@ -553,9 +629,19 @@ export async function formatDiffs(parts: RepoDiff[], cache?: RepoCache): Promise
 }
 
 /**
- * Path of a repository for its header, mainRoot is the repository of the first workspace folder
+ * Repository of the first workspace folder, undefined if that folder is in none
  */
-function getRepoLabel(root: string, mainRoot?: string): string {
+export async function getMainRoot(cache?: RepoCache): Promise<string | undefined> {
+  const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  return folder !== undefined
+    ? findRepo(folder, folder, cache).then(repo => repo.root, () => undefined)
+    : undefined;
+}
+
+/**
+ * Path of a repository for its header and for lists, mainRoot is the repository of the first workspace folder
+ */
+export function getRepoLabel(root: string, mainRoot?: string): string {
   const folder = vscode.workspace.workspaceFolders?.find(({ uri }) => !path.relative(uri.fsPath, root));
   if (folder) {
     return folder.name;
@@ -565,5 +651,6 @@ function getRepoLabel(root: string, mainRoot?: string): string {
   if (path.isAbsolute(label) && mainRoot) {
     label = toSlashes(path.relative(mainRoot, root));
   }
-  return path.isAbsolute(label) || label.startsWith("..") ? path.basename(root) : label;
+  // Empty: mainRoot itself, above its workspace folder
+  return !label || path.isAbsolute(label) || label.startsWith("..") ? path.basename(root) : label;
 }

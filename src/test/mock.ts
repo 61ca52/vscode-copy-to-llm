@@ -28,6 +28,37 @@ async function showMessage(message: string): Promise<void> {
   messages.push(message);
 }
 
+/**
+ * Texts typed in the next selection lists, undefined for Escape
+ */
+export const answers: (string | undefined)[] = [];
+
+/**
+ * Labels in every selection list shown
+ */
+export const lists: string[][] = [];
+
+/**
+ * Choose the item whose label is the next answer, or whose description contains it if the list searches there
+ */
+async function showQuickPick<T extends vscode.QuickPickItem>(
+  items: T[],
+  options?: vscode.QuickPickOptions
+): Promise<T | undefined> {
+  lists.push(items.map(({ label }) => label));
+  const answer = answers.shift();
+  if (answer === undefined) {
+    return undefined;
+  }
+  const item = items.find(({ label, description }) =>
+    label === answer || (options?.matchOnDescription && description?.includes(answer))
+  );
+  if (!item) {
+    throw new Error(`"${answer}" is not in the list`);
+  }
+  return item;
+}
+
 export const commands = {
   registerCommand(name: string, handler: Handler): vscode.Disposable {
     handlers.set(name, handler);
@@ -88,6 +119,7 @@ export const window = {
   showInformationMessage: showMessage,
   showWarningMessage: showMessage,
   showErrorMessage: showMessage,
+  showQuickPick,
   async showTextDocument(document: vscode.TextDocument): Promise<void> {
     window.activeTextEditor = { document } as vscode.TextEditor;
   },

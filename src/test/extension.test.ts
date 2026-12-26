@@ -148,6 +148,33 @@ async function copyTimeline(shown: string | undefined, ...items: TimelineItem[])
 }
 
 /**
+ * Copy a commit, branch or stash with the texts typed in the selection lists. The repository is that of the menu in the
+ * Source Control view, undefined for the Command Palette.
+ */
+async function copyRevision(answers: string[], repository?: string): Promise<string[]> {
+  mock.lists.length = 0;
+  mock.answers.splice(0, Infinity, ...answers);
+  const args = repository === undefined ? [] : [{ rootUri: mock.Uri.file(repository) }];
+  const lines = await copyLines("extension.copyRevisionDiffToLLM", args);
+  assert.equal(mock.lists.length, answers.length);
+  return lines;
+}
+
+/**
+ * Do the same from the Command Palette when nothing gets copied, and return the messages
+ */
+async function copyNoRevision(...answers: (string | undefined)[]): Promise<string[]> {
+  mock.lists.length = 0;
+  mock.messages.length = 0;
+  mock.answers.splice(0, Infinity, ...answers);
+  await mock.env.clipboard.writeText("before");
+  await mock.commands.executeCommand("extension.copyRevisionDiffToLLM");
+  assert.equal(mock.lists.length, answers.length);
+  assert.equal(await mock.env.clipboard.readText(), "before");
+  return [...mock.messages];
+}
+
+/**
  * Copied lines of a diff. The "index" line is left out: its hashes depend on the Git version.
  */
 async function copyLines(command: string, args: unknown[]): Promise<string[]> {
@@ -761,6 +788,132 @@ test("copies timeline entries of repositories below the workspace folder", async
     "```",
   ]);
   mock.repositories.length = 0;
+});
+
+test("copies only the changes of a chosen branch", async () => {
+  const repo = createRepo("branches");
+  openFolders(repo);
+  git(repo, "branch", "--move", "main");
+  git(repo, "checkout", "-b", "feature");
+  write("branches/a.txt", "new\n");
+  commit(repo);
+  // Remote can send such tag: "git diff" writes that file
+  git(repo, "update-ref", "refs/tags/--output=c.txt", "HEAD");
+  git(repo, "checkout", "main");
+  write("branches/b.txt", "new\n");
+  commit(repo);
+
+  const expected = ["```diff", ...changedDiff, "```"];
+  assert.deepEqual(await copyRevision(["What another branch changed", "feature"]), expected);
+  assert.ok(!mock.lists[1].includes("--output=c.txt"));
+  assert.deepEqual(
+    await copyRevision(["What the current branch changed", "feature"]),
+    ["```diff", ...createDiff("b.txt", "old", "new"), "```"]
+  );
+  assert.deepEqual(await copyNoRevision("What another branch changed", "main"), ["No changes to diff."]);
+
+  // No common commit
+  git(repo, "checkout", "--orphan", "other");
+  commit(repo);
+  const [message] = await copyNoRevision("What another branch changed", "feature");
+  assert.match(message, /^Git diff failed: .*HEAD\.\.\.feature/);
+});
+
+test("copies a chosen commit", async () => {
+  const repo = createRepo("commits");
+  openFolders(repo);
+  const first = git(repo, "rev-parse", "HEAD").trim();
+  git(repo, "checkout", "-b", "side");
+  write("commits/a.txt", "new\n");
+  commit(repo);
+  git(repo, "checkout", "-");
+  write("commits/b.txt", "new\n");
+  commit(repo);
+  git(repo, "merge", "--message", "merged", "side");
+
+  // Found by description
+  assert.deepEqual(
+    await copyRevision(["Commit", `${first.slice(0, 7)}, Test, `]),
+    createBlock(git(repo, "show", "--format=", first))
+  );
+  assert.deepEqual(await copyRevision(["Commit", "merged"]), ["```diff", ...changedDiff, "```"]);
+});
+
+test("copies a chosen stash", async () => {
+  const repo = createRepo("stashes");
+  openFolders(repo);
+  write("stashes/b.txt", "new\n");
+  git(repo, "stash", "push", "--message", "older");
+  write("stashes/a.txt", "new\n");
+  write("stashes/c.txt", "new\n");
+  git(repo, "stash", "--include-untracked");
+
+  const expected = ["```diff", ...changedDiff, ...createNewDiff("c.txt"), "```"];
+  assert.deepEqual(await copyRevision(["Stash", "stash@{0}"]), expected);
+  assert.match(mock.lists[1][1], /^On .+: older$/);
+});
+
+test("copies a commit of a chosen repository", async () => {
+  const library = createRepo("chosen-library");
+  const repo = createRepo("chosen");
+  const submodule = path.join(repo, "libs/sub");
+  // Not initialized: not in list
+  git(repo, "submodule", "add", library, "libs/other");
+  git(repo, "submodule", "deinit", "--force", "libs/other");
+  openFolders(repo);
+  // One repository: no list
+  assert.deepEqual(await copyRevision(["Commit", "first"]), createBlock(git(repo, "show", "--format=", "HEAD")));
+
+  git(repo, "submodule", "add", library, "libs/sub");
+  git(repo, "commit", "--message", "second");
+  write("chosen/libs/sub/a.txt", "new\n");
+  commit(submodule);
+  const expected = ["```diff", "# Submodule: libs/sub", ...changedDiff, "```"];
+  assert.deepEqual(await copyRevision(["libs/sub", "Commit", "next"]), expected);
+  assert.deepEqual(mock.lists[0], ["chosen", "libs/sub"]);
+  // Menu in Source Control view
+  assert.deepEqual(await copyRevision(["Commit", "next"], submodule), expected);
+
+  // Folder below root, second folder
+  const second = createRepo("chosen-second");
+  write("chosen-second/a.txt", "new\n");
+  commit(second);
+  openFolders(path.join(repo, "libs"), second);
+  assert.deepEqual(
+    await copyRevision(["chosen-second", "Commit", "next"]),
+    ["```diff", "# Repository: chosen-second", ...changedDiff, "```"]
+  );
+  assert.deepEqual(mock.lists[0], ["chosen", "libs/sub", "chosen-second"]);
+
+  // Submodule without entry in .gitmodules: Git stops there
+  git(repo, "update-index", "--add", "--cacheinfo", `160000,${git(library, "rev-parse", "HEAD").trim()},broken`);
+  openFolders(repo);
+  mock.answers.push("Commit", "first");
+  mock.messages.length = 0;
+  await mock.commands.executeCommand("extension.copyRevisionDiffToLLM");
+  assert.match(mock.messages[0], /^Submodules can be missing, because Git failed in .+'broken'/);
+  assert.deepEqual(mock.messages.slice(1), ["Git diff copied to clipboard."]);
+});
+
+test("copies nothing without a choice", async () => {
+  const empty = path.dirname(write("no-commit/a.txt", "new\n"));
+  git(empty, "init");
+  const plain = path.dirname(write("plain/a.txt", "new\n"));
+  openFolders(empty, plain, createRepo("choice"));
+
+  for (const answers of [[undefined], ["choice", undefined], ["choice", "Commit", undefined]]) {
+    assert.deepEqual(await copyNoRevision(...answers), []);
+  }
+  const [, kinds] = mock.lists;
+  for (const kind of kinds) {
+    assert.deepEqual(await copyNoRevision("no-commit", kind), ["Nothing to choose from."]);
+  }
+
+  openFolders(plain);
+  const [message] = await copyNoRevision();
+  assert.match(message, /^Git diff failed: .+plain: /);
+  openFolders();
+  assert.deepEqual(await copyNoRevision(), ["No open workspace - nothing to diff."]);
 });
 
 test("copies nothing when VS Code does not pass the timeline entry", async () => {

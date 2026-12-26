@@ -7,8 +7,9 @@ import { TextDecoder } from "util";
 import { diffEditor, EditorDiff, getDiffEditor } from "./diffEditor";
 import { fence } from "./fence";
 import {
-  diffRepo, findGit, findRepo, formatDiffs, getRepoFolder, getSubmodules, Group, GROUPS, RepoCache, RepoDiff
+  diffRepo, findGit, findRepo, findRepos, formatDiffs, getRepoFolder, Group, GROUPS, RepoCache, RepoDiff
 } from "./git";
+import { diffRevision } from "./revision";
 import { diffTimeline, TimelineItem } from "./timeline";
 
 export function activate(context: vscode.ExtensionContext) {
@@ -136,23 +137,7 @@ export function activate(context: vscode.ExtensionContext) {
           addError(folder ?? path.dirname(file), err);
         }
       }
-      for (const folder of folders) {
-        try {
-          const { root, submodule } = await findRepo(folder, folder, cache);
-          // Two folders in one repository, submodule selected with its parent
-          if (repos.has(root)) {
-            continue;
-          }
-          addRepo(root, submodule);
-          const { submodules, error } = await getSubmodules(root);
-          submodules.forEach(submoduleRoot => addRepo(submoduleRoot, true));
-          if (error) {
-            addError(root, error);
-          }
-        } catch (err: any) {
-          addError(folder, err);
-        }
-      }
+      (await findRepos(folders, cache, addError)).forEach((submodule, root) => addRepo(root, submodule));
 
       const diffs: RepoDiff[] = [];
       for (const [root, { submodule, groups }] of repos) {
@@ -191,10 +176,27 @@ export function activate(context: vscode.ExtensionContext) {
     }
   );
   context.subscriptions.push(copyTimelineDiff);
+
+  const copyRevisionDiff = vscode.commands.registerCommand(
+    "extension.copyRevisionDiffToLLM",
+    async (repository?: vscode.SourceControl) => {
+      const rootUri = repository?.rootUri;
+      if (!rootUri && !vscode.workspace.workspaceFolders?.length) {
+        vscode.window.showWarningMessage("No open workspace - nothing to diff.");
+        return;
+      }
+      const cache: RepoCache = new Map();
+      const result = await diffRevision(rootUri, cache).catch((error: Error) => ({ diffs: [], error }));
+      if (result) {
+        await finishDiff(result, cache);
+      }
+    }
+  );
+  context.subscriptions.push(copyRevisionDiff);
 }
 
 /**
- * End of a "Copy Git Diff to LLM" run: write the clipboard, show what is missing, open the preview.
+ * End of every command that copies diffs: write the clipboard, show what is missing, open the preview.
  * Without a diff, it only shows the reason.
  */
 async function finishDiff({ diffs, error, warning }: EditorDiff, cache: RepoCache) {

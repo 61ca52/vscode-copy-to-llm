@@ -39,6 +39,10 @@
       {
         "command": "extension.copyTimelineDiffToLLM",
         "title": "Copy Git Diff to LLM"
+      },
+      {
+        "command": "extension.copyRevisionDiffToLLM",
+        "title": "Copy Commit, Branch or Stash Diff to LLM"
       }
     ],
     "menus": {
@@ -60,11 +64,21 @@
           "command": "extension.copyDiffToLLM",
           "group": "z_commands",
           "when": "scmProvider == git"
+        },
+        {
+          "command": "extension.copyRevisionDiffToLLM",
+          "group": "z_commands",
+          "when": "scmProvider == git"
         }
       ],
       "scm/sourceControl": [
         {
           "command": "extension.copyDiffToLLM",
+          "group": "z_commands",
+          "when": "scmProvider == git"
+        },
+        {
+          "command": "extension.copyRevisionDiffToLLM",
           "group": "z_commands",
           "when": "scmProvider == git"
         }

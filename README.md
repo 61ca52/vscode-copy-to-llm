@@ -98,6 +98,20 @@ In the Timeline view, the command copies what the selected entries changed in th
 
 Several changes are copied oldest first, so that they can be applied in this order. If the file was renamed later, the diff shows its name from that time. VS Code lists "Uncommitted Changes" only if the setting `git.timeline.showUncommitted` is on.
 
+### Copy a Commit, Branch or Stash
+"Copy Commit, Branch or Stash Diff to LLM" copies one of the following without checking anything out:
+
+| Entry | Copied changes |
+| --- | --- |
+| Commit | One of the latest 200 commits of the current branch; for a merge commit, the difference to its first parent |
+| What another branch changed | All commits of another branch or a tag since it separated from the current branch, as one diff |
+| What the current branch changed | All commits of the current branch since it separated from another branch or a tag, as one diff |
+| Stash | All changes in a stash, including untracked files; needs Git 2.32 or newer |
+
+1. Start the command from the Command Palette or, in the Source Control view, from the context menu of a repository or its "..." menu in the section "Changes".
+2. After a start from the Command Palette, choose the repository of a workspace folder or an initialized submodule. If there is only one, this step is skipped.
+3. Choose an entry of the table, then the commit, branch, tag or stash. To find a commit, type a part of its subject, short id, author or age.
+
 ### Keyboard shortcut
 
 To start "Copy to LLM" with a key, run **Preferences: Open Keyboard Shortcuts (JSON)** from the Command Palette and add a binding to `keybindings.json`:
