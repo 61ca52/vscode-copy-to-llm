@@ -305,7 +305,7 @@ export function activate(context: vscode.ExtensionContext) {
 
       const doc = editor.document;
       const langId = doc.languageId || "";
-      const filePath = getDisplayPath(doc.fileName);
+      const filePath = getDisplayPath(doc.uri);
 
       const blocks = selections.map((sel: vscode.Selection) => {
         const text = doc.getText(sel);
@@ -556,7 +556,7 @@ async function copySelectedToLLM(uris: vscode.Uri[], document?: vscode.TextDocum
   let content = "";
 
   if (document) {
-    const label = getDisplayPath(document.fileName);
+    const label = getDisplayPath(document.uri);
     content += `${label}:\n${fence(document.getText())}\n\n`;
     counts.copied++;
   }
@@ -575,7 +575,7 @@ async function copySelectedToLLM(uris: vscode.Uri[], document?: vscode.TextDocum
         counts.skipped++;
         continue;
       }
-      const label = getDisplayPath(file.fsPath);
+      const label = getDisplayPath(file);
       content += `${label}:\n${fence(fileContent)}\n\n`;
       counts.copied++;
     } catch {
@@ -674,12 +674,13 @@ async function generateContent(
   let content = "";
   for (const file of files) {
     try {
-      const fileContent = await readText(vscode.Uri.file(file));
+      const uri = vscode.Uri.file(file);
+      const fileContent = await readText(uri);
       if (fileContent === undefined) {
         counts.skipped++;
         continue;
       }
-      const label = getDisplayPath(file, basePath);
+      const label = getDisplayPath(uri, basePath);
       content += `${label}:\n${fence(fileContent)}\n\n`;
       counts.copied++;
     } catch {
@@ -735,25 +736,29 @@ function fence(content: string, info = ""): string {
   return `${mark}${info}\n${content}${content.endsWith("\n") ? "" : "\n"}${mark}`;
 }
 
-function getDisplayPath(filePath: string, basePathOverride?: string): string {
+function getDisplayPath(uri: vscode.Uri, basePathOverride?: string): string {
   const config = vscode.workspace.getConfiguration("copyToLLM");
   const useRelative = config.get<boolean>("useRelativePaths", false);
   if (useRelative) {
-    const wsFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    if (wsFolder) {
-      // Return path relative to workspace root, with Unix-style slashes
-      return path.relative(wsFolder, filePath).replace(/\\/g, "/");
+    // File opened before it exists: untitled too, path absolute
+    if (uri.scheme === "untitled" && !path.isAbsolute(uri.path)) {
+      return uri.path;
     }
+    // Git side of diff editor, notebook cell: own scheme, in no workspace folder
+    const file = vscode.workspace.getWorkspaceFolder(uri) ? uri : vscode.Uri.file(uri.fsPath);
+    return vscode.workspace.getWorkspaceFolder(file)
+      ? vscode.workspace.asRelativePath(file)
+      : path.basename(file.fsPath);
   }
   // Default behavior: same as before
   if (basePathOverride) {
     const relativeToBase = path
-      .relative(basePathOverride, filePath)
+      .relative(basePathOverride, uri.fsPath)
       .replace(/\\/g, "/");
     const baseName = path.basename(basePathOverride);
     return `${baseName}/${relativeToBase}`;
   } else {
-    return path.basename(filePath);
+    return path.basename(uri.fsPath);
   }
 }
 
