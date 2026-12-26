@@ -614,72 +614,7 @@ async function getFilesByExtensions(dirPath: string, counts: CopyCounts): Promis
   const files: string[] = [];
 
   const config = vscode.workspace.getConfiguration("copyToLLM");
-  const extensions = config.get<string[]>("extensions", [
-    ".js",
-    ".jsx",
-    ".ts",
-    ".tsx",
-    ".mjs",
-    ".cjs",
-    ".html",
-    ".htm",
-    ".xml",
-    ".ejs",
-    ".pug",
-    ".jade",
-    ".twig",
-    ".erb",
-    ".mustache",
-    ".latte",
-    ".css",
-    ".scss",
-    ".sass",
-    ".less",
-    ".styl",
-    ".json",
-    ".jsonc",
-    ".yaml",
-    ".yml",
-    ".toml",
-    ".ini",
-    ".env",
-    ".md",
-    ".markdown",
-    ".txt",
-    ".ex",
-    ".exs",
-    ".heex",
-    ".leex",
-    ".eex",
-    ".vue",
-    ".svelte",
-    ".astro",
-    ".py",
-    ".rb",
-    ".php",
-    ".java",
-    ".c",
-    ".cpp",
-    ".h",
-    ".hpp",
-    ".cs",
-    ".go",
-    ".rs",
-    ".swift",
-    ".kt",
-    ".kts",
-    ".dart",
-    ".sql",
-    ".sh",
-    ".bat",
-    ".ps1",
-    ".csv",
-    ".tsv",
-    ".cfg",
-    ".conf",
-    ".properties",
-    ".ics",
-  ]);
+  const extensions = config.get<string[]>("extensions", []).map(entry => entry.toLowerCase());
   const ignorePatterns = config.get<string[]>("ignore", []);
   const minimatchers = ignorePatterns.map(pattern =>
     // "/" at end never matches, matchBase: pattern without "/" matches at any depth
@@ -716,8 +651,12 @@ async function getFilesByExtensions(dirPath: string, counts: CopyCounts): Promis
         if (entry.isDirectory()) {
           await traverse(fullPath);
         } else if (entry.isFile()) {
-          const fileExtension = path.extname(entry.name);
-          if (extensions.includes(fileExtension)) {
+          const name = entry.name.toLowerCase();
+          // Not extname: empty for .env and Dockerfile
+          const isIncluded = extensions.some(extension =>
+            name === extension || (extension.startsWith(".") && name.endsWith(extension))
+          );
+          if (isIncluded) {
             files.push(fullPath);
           } else {
             counts.skipped++;

@@ -107,7 +107,6 @@
             ".yml",
             ".toml",
             ".ini",
-            ".env",
             ".md",
             ".markdown",
             ".txt",
@@ -145,7 +144,7 @@
             ".properties",
             ".ics"
           ],
-          "description": "File extensions to include when copying directories"
+          "description": "File extensions (\".ts\") or complete file names (\"Dockerfile\") to include when copying directories. Case is ignored."
         },
         "copyToLLM.useRelativePaths": {
           "type": "boolean",
