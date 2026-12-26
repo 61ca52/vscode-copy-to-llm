@@ -87,6 +87,7 @@ You can customize the extension behavior via **Settings** → **Extensions** →
 | **Extensions**         | `copyToLLM.extensions`       | `string[]` | `[".ts", ".tsx", ".mjs", ".ex", ".heex", ".svelte"]` | File extensions to include when copying directories.                                  |
 | **Use Relative Paths** | `copyToLLM.useRelativePaths` | `boolean`  | `false`                                              | Always accompany the file name with the directory in which it is located within the project. |
 | **Show Preview**       | `copyToLLM.showPreview`      | `boolean`  | `true`                                                                                    | If `false`, skip opening a Markdown preview editor after copying.           |
+| **Ignore**             | `copyToLLM.ignore`           | `string[]` | `["**/node_modules", "**/.git"]`                     | Glob patterns for files and folders to leave out when copying folders. A pattern without a slash matches at any depth, as in `.gitignore`; a slash at the end has no effect. Your own list replaces the default completely. Example: `["**/node_modules", "**/.git", "*.md"]` also leaves out all Markdown files. |
 
 ### JSON Configuration Example
 

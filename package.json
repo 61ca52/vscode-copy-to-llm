@@ -162,8 +162,11 @@
           "items": {
             "type": "string"
           },
-          "default": [],
-          "description": "An array of glob patterns to ignore when copying files and directories."
+          "default": [
+            "**/node_modules",
+            "**/.git"
+          ],
+          "description": "Glob patterns for files and folders to leave out when copying folders. Your own list replaces the default completely."
         }
       }
     }

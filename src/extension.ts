@@ -681,20 +681,30 @@ async function getFilesByExtensions(dirPath: string, counts: CopyCounts): Promis
     ".ics",
   ]);
   const ignorePatterns = config.get<string[]>("ignore", []);
-  const minimatchers = ignorePatterns.map(pattern => new Minimatch(pattern, { dot: true }));
+  const minimatchers = ignorePatterns.map(pattern =>
+    // "/" at end never matches, matchBase: pattern without "/" matches at any depth
+    new Minimatch(pattern.replace(/\/+$/, ""), { dot: true, matchBase: true })
+  );
 
   async function traverse(currentPath: string) {
     try {
       const entries = await fs.promises.readdir(currentPath, {
         withFileTypes: true,
       });
+      const workspaceFolder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(currentPath));
+      const roots = [
+        // Same result for every clicked folder
+        workspaceFolder?.uri.fsPath ?? dirPath,
+        // Keeps older settings working
+        dirPath,
+      ];
       for (const entry of entries) {
         const fullPath = path.join(currentPath, entry.name);
-        const relativePath = path.relative(dirPath, fullPath);
+        const relativePaths = roots.map(root => path.relative(root, fullPath));
 
         let isIgnored = false;
         for (const matcher of minimatchers) {
-          if (matcher.match(relativePath)) {
+          if (relativePaths.some(relativePath => matcher.match(relativePath))) {
             isIgnored = true;
             break;
           }
