@@ -4,7 +4,7 @@
   "description": "Copy directory or file contents to LLM format",
   "version": "0.1.1",
   "engines": {
-    "vscode": "^1.60.0"
+    "vscode": "^1.91.0"
   },
   "categories": [
     "Other"
@@ -180,11 +180,11 @@
     "package": "vsce package"
   },
   "dependencies": {
-    "minimatch": "^10.0.3"
+    "minimatch": "^11.0.23"
   },
   "devDependencies": {
     "@types/node": "^20",
-    "@types/vscode": "^1.60.0",
+    "@types/vscode": "~1.91.0",
     "@typescript-eslint/eslint-plugin": "^4.22.0",
     "@typescript-eslint/parser": "^4.22.0",
     "eslint": "^7.25.0",
