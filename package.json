@@ -15,12 +15,13 @@
     "type": "git",
     "url": "https://github.com/TKasperczyk/vscode-copy-to-llm"
   },
-  "activationEvents": [
-    "onCommand:extension.copyToLLM",
-    "onCommand:extension.copySelectionToLLM",
-    "onCommand:extension.copyDiffToLLM"
-  ],
   "main": "./out/extension.js",
+  "capabilities": {
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "Copy to LLM reads files from the local disk."
+    }
+  },
   "contributes": {
     "commands": [
       {
@@ -47,14 +48,15 @@
       "scm/title": [
         {
           "command": "extension.copyDiffToLLM",
-          "group": "z_commands"
+          "group": "z_commands",
+          "when": "scmProvider == git"
         }
       ],
       "scm/resourceState/context": [
         {
           "command": "extension.copyDiffToLLM",
           "group": "z_commands",
-          "isMultiResourceCommand": true
+          "when": "scmProvider == git"
         }
       ],
       "editor/context": [
